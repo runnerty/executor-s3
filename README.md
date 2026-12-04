@@ -50,6 +50,21 @@ Add in [config.json]:
 }
 ```
 
+For a service compatible with S3 (MinIO, Ceph...), add its URL in `endpoint`, and `"forcePathStyle": true` if it wants the bucket in the path of the URL:
+
+```json
+{
+  "id": "s3_minio",
+  "type": "@runnerty-executor-s3",
+  "accessKeyId": "ABC123",
+  "secretAccessKey": "ABC123",
+  "region": "us-east-1",
+  "bucket": "my-bucket",
+  "endpoint": "http://localhost:9000",
+  "forcePathStyle": true
+}
+```
+
 ### Plan samples:
 
 Add in [plan.json]:
@@ -105,6 +120,8 @@ Add in [plan.json]:
   "remote_path": "folder_test/*.txt"
 }
 ```
+
+The pattern deletes the files of its folder whose name matches it (not the ones of its subfolders). `*` is any text in a name; the other characters are themselves.
 
 [runnerty]: http://www.runnerty.io
 [downloads-image]: https://img.shields.io/npm/dm/@runnerty/executor-s3.svg

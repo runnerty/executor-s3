@@ -40,9 +40,15 @@
             "bucket-owner-full-control"
           ]
         },
-        "ContentType": {"type": "string"},
+        "ContentType": { "type": "string" },
         "region": {
           "type": "string"
+        },
+        "endpoint": {
+          "type": "string"
+        },
+        "forcePathStyle": {
+          "type": ["boolean", "string"]
         }
       }
     },
@@ -68,7 +74,7 @@
                 "bucket-owner-full-control"
               ]
             },
-            "ContentType": {"type": "string"},
+            "ContentType": { "type": "string" },
             "bucket": { "type": "string" }
           }
         },

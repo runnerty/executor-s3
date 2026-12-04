@@ -1,10 +1,19 @@
 {
   "name": "@runnerty/executor-s3",
-  "version": "3.0.4",
+  "version": "4.0.0-alpha.0",
   "description": "Runnerty module: s3 executor",
   "author": "Runnerty Tech",
   "license": "MIT",
-  "main": "index.js",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "scripts": {
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
+    "test": "node -e \"require('node:fs').rmSync('build', { recursive: true, force: true })\" && tsc && node --test --test-timeout=30000 \"build/test/**/*.test.js\"",
+    "lint": "eslint . && prettier --check .",
+    "prepack": "npm run build",
+    "check-local-dependencies": "node -e \"const p=require('./package.json');const l=Object.entries(p.dependencies||{}).filter(([,v])=>/^(file|link):/.test(v));if(l.length){console.error('Not publishable: local dependencies '+l.map(([n,v])=>n+'@'+v).join(', '));process.exit(1)}\"",
+    "prepublishOnly": "npm run check-local-dependencies && npm run lint && npm test"
+  },
   "repository": {
     "type": "git",
     "url": "git+https://github.com/runnerty/executor-s3.git"
@@ -17,20 +26,27 @@
   "bugs": {
     "url": "https://github.com/runnerty/executor-s3/issues"
   },
-  "scripts": {
-    "lint": "eslint '**/*.js' && prettier --check '**'"
-  },
   "homepage": "https://github.com/runnerty/executor-s3#readme",
   "dependencies": {
-    "@runnerty/module-core": "~3.1.1",
-    "aws-sdk": "^2.1160.0",
-    "glob-to-regexp": "~0.4.1",
-    "is-glob": "~4.0.3"
+    "@aws-sdk/client-s3": "~3.1184.0",
+    "@aws-sdk/lib-storage": "~3.1184.0",
+    "@runnerty/module-core": "file:../module-core"
   },
   "devDependencies": {
-    "eslint": "^8.18.0",
-    "eslint-config-prettier": "^8.5.0",
-    "eslint-plugin-prettier": "^4.0.0",
-    "prettier": "^2.7.1"
-  }
+    "@eslint/js": "^9.39.5",
+    "@types/node": "^22.20.7",
+    "eslint": "^9.39.5",
+    "eslint-config-prettier": "^9.1.2",
+    "eslint-plugin-prettier": "^5.5.7",
+    "globals": "^17.15.0",
+    "prettier": "^3.10.2",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.74.0"
+  },
+  "files": [
+    "dist/",
+    "schema.json",
+    "scaffold/",
+    "CHANGELOG.md"
+  ]
 }
