@@ -36,11 +36,26 @@ export class FakeS3 {
   failNext = 0;
   /** How the next objects are served: half of each one, and the rest `ms` later ('cut': the connection is cut). */
   slowObjects: (number | 'cut')[] = [];
+  /**
+   * The next requests are handled this many milliseconds after they have been received whole, one number for each,
+   * as on a slow network. A request whose client has gone by then is not handled: it never reached S3.
+   */
+  delays: number[] = [];
+  /** Requests that have started to arrive (handled or not). */
+  received = 0;
   private uploads = new Map<string, Map<number, Buffer>>();
   private server = http.createServer((req, res) => {
+    this.received++;
+    const delay = this.delays.shift();
     const chunks: Buffer[] = [];
     req.on('data', chunk => chunks.push(chunk));
-    req.on('end', () => this.handle(req, Buffer.concat(chunks), res));
+    req.on('end', () => {
+      if (!delay) return this.handle(req, Buffer.concat(chunks), res);
+      setTimeout(() => {
+        if (!res.socket || res.socket.destroyed) return;
+        this.handle(req, Buffer.concat(chunks), res);
+      }, delay);
+    });
   });
   endpoint = '';
 

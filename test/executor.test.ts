@@ -28,6 +28,8 @@ beforeEach(() => {
   s3.denied.clear();
   s3.failNext = 0;
   s3.slowObjects = [];
+  s3.delays = [];
+  s3.received = 0;
   s3.maxKeys = 1000;
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'runnerty-s3-test-'));
 });
@@ -424,13 +426,37 @@ describe('kill', () => {
     assert.equal(fs.readFileSync(file).length, 4000);
   });
 
-  test('a killed upload ends the process once', async () => {
+  // The PutObject of a small file (one request) had no abort signal: the kill cut its connection, the SDK took
+  // that as an error of the network and sent it again, and the object was uploaded after the process was killed.
+  test('a killed upload is not uploaded: the request in flight is cut and not sent again', async () => {
     const file = localFile('up.txt', 'content');
-    s3.failNext = 0;
+    s3.delays = [300];
     const { executor, state, settled } = run({ method: 'upload', local_file: file, remote_file: 'up.txt' });
+    await sleep(150);
+    // (the PutObject is with S3, which has not answered yet)
+    assert.equal(s3.received, 1);
     await executor.killMain('timeout', { end: 'error' });
     assert.equal(await settled, 'rejected');
-    await sleep(150);
+    await sleep(500);
+    assert.equal(s3.bucket('my-bucket').has('up.txt'), false);
+    assert.equal(s3.received, 1);
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+  });
+
+  test('a killed multipart upload is not completed, and its parts are removed from S3', async () => {
+    // (more than the 5 MB of a part: two parts)
+    const file = localFile('big.bin', Buffer.alloc(6 * 1024 * 1024, 'a'));
+    s3.delays = [0, 300, 300];
+    const { executor, state, settled } = run({ method: 'upload', local_file: file, remote_file: 'big.bin' });
+    // (the upload is created and its parts are with S3, which has not answered them yet)
+    for (let i = 0; i < 100 && s3.received < 3; i++) await sleep(20);
+    assert.equal(s3.received, 3);
+    await executor.killMain('timeout', { end: 'error' });
+    assert.equal(await settled, 'rejected');
+    await sleep(600);
+    assert.equal(s3.bucket('my-bucket').has('big.bin'), false);
+    const multipart = s3.requests.filter(r => r.query.has('uploadId')).map(r => r.method);
+    assert.deepEqual(multipart, ['DELETE']);
     assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
   });
 });

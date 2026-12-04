@@ -1,7 +1,13 @@
 import fs = require('fs');
 import path = require('path');
 import { pipeline } from 'stream/promises';
-import { DeleteObjectsCommand, GetObjectCommand, S3Client, paginateListObjectsV2 } from '@aws-sdk/client-s3';
+import {
+  AbortMultipartUploadCommand,
+  DeleteObjectsCommand,
+  GetObjectCommand,
+  S3Client,
+  paginateListObjectsV2
+} from '@aws-sdk/client-s3';
 import type { DeletedObject, ObjectCannedACL, S3ClientConfig, _Error as S3DeleteError } from '@aws-sdk/client-s3';
 import { Upload } from '@aws-sdk/lib-storage';
 import { Executor } from '@runnerty/module-core';
@@ -117,6 +123,15 @@ class s3Executor extends Executor<S3Params> {
     }
 
     const client = this.createClient(params);
+    // Every request of the client is cut by the kill, also the ones that the SDK sends by itself: the PutObject
+    // of lib-storage (a file of one part) and its parts go without an abort signal, and when `destroy` cut their
+    // connection the SDK took it as an error of the network and sent them again, after the kill. Except the one
+    // that undoes a killed multipart upload, which has to go after the kill (or its parts would stay in S3).
+    const send = client.send.bind(client) as (command: unknown, options?: object) => Promise<unknown>;
+    client.send = ((command: unknown, options?: object) =>
+      command instanceof AbortMultipartUploadCommand
+        ? send(command, options)
+        : send(command, { ...options, abortSignal: attempt.abort.signal })) as unknown as S3Client['send'];
     let data: unknown;
     try {
       data = await action(client, params, attempt);
