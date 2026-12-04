@@ -4,7 +4,7 @@
   "definitions": {
     "config": {
       "type": "object",
-      "required": ["id", "type", "apiVersion", "accessKeyId", "secretAccessKey", "region"],
+      "required": ["id", "type"],
       "properties": {
         "id": {
           "type": "string"

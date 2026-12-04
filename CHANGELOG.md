@@ -19,6 +19,9 @@ Version for Runnerty 4.
 
 ### Bug fixes
 
+- **A killed process stops its transfer.** Killed by its timeout or by a stop of its chain, the upload, the download or the deletion went on. With `retries`, the killed attempt ended the retry that had started (the process ended twice) while both wrote the same local file. The requests are aborted now.
+- **A download that is cut or killed leaves no file**: the part that had arrived stayed there, and could be taken as the whole file.
+- **The config only requires `id` and `type`.** The schema asked for `apiVersion`, `accessKeyId`, `secretAccessKey` and `region`, so Runnerty refused a config without keys (a role of AWS, the credentials of the environment) and the one of the README for a service compatible with S3.
 - **A pattern of `delete` that does not start with `*`** (`folder/report-*.txt`) **deletes the files that match.** 3.x tested it on the whole key (`folder/report-1.txt`) and nothing matched.
 - **A pattern at the root of the bucket** (`*.txt`) **works.** 3.x listed the keys that started by `.`.
 - **A pattern that matches more than 1000 files deletes all of them.** 3.x read only the first page of the list, and sent every key in one request, while S3 takes up to 1000.

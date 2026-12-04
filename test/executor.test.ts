@@ -27,6 +27,7 @@ beforeEach(() => {
   s3.requests = [];
   s3.denied.clear();
   s3.failNext = 0;
+  s3.slowObjects = [];
   s3.maxKeys = 1000;
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'runnerty-s3-test-'));
 });
@@ -395,5 +396,62 @@ describe('retries', () => {
     assert.equal(await settled, 'rejected');
     assert.deepEqual(state, { ended: 0, errored: 3, retried: 2 });
     assert.match(process.err_output, /^S3 download file Error: AccessDenied/);
+  });
+});
+
+const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+
+describe('kill', () => {
+  // A timeout with action "error" and a retry: the download of the killed attempt must not end the retry, nor
+  // write the file that the retry is writing.
+  test('a killed download is aborted, and does not end the retry', async () => {
+    s3.bucket('my-bucket').set('big.bin', Buffer.alloc(4000, 'a'));
+    // The first attempt would end in the middle of the retry:
+    s3.slowObjects = [250, 400];
+    const file = localFile('big.bin');
+    const { executor, state, settled } = run(
+      { method: 'download', remote_file: 'big.bin', local_file: file },
+      { retries: 1, retry_delay: '150ms' }
+    );
+    await sleep(80);
+    await executor.killMain('timeout', { end: 'error' });
+    await sleep(40);
+    // (nothing of the killed attempt is left)
+    assert.equal(fs.existsSync(file), false);
+    assert.equal(await settled, 'resolved');
+    await sleep(100);
+    assert.deepEqual(state, { ended: 1, errored: 1, retried: 1 });
+    assert.equal(fs.readFileSync(file).length, 4000);
+  });
+
+  test('a killed upload ends the process once', async () => {
+    const file = localFile('up.txt', 'content');
+    s3.failNext = 0;
+    const { executor, state, settled } = run({ method: 'upload', local_file: file, remote_file: 'up.txt' });
+    await executor.killMain('timeout', { end: 'error' });
+    assert.equal(await settled, 'rejected');
+    await sleep(150);
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+  });
+});
+
+describe('downloads that are cut', () => {
+  test('no partial file is left', async () => {
+    s3.bucket('my-bucket').set('cut.bin', Buffer.alloc(4000, 'a'));
+    s3.slowObjects = ['cut'];
+    const file = localFile('cut.bin');
+    const { state, settled } = run({ method: 'download', remote_file: 'cut.bin', local_file: file });
+    assert.equal(await settled, 'rejected');
+    assert.equal(fs.existsSync(file), false);
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+  });
+});
+
+describe('schema', () => {
+  const schema = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'schema.json'), 'utf8'));
+
+  // The config of the README for MinIO has no apiVersion, and a role of AWS has no keys: Runnerty refused both.
+  test('only id and type are required in the config', () => {
+    assert.deepEqual(schema.definitions.config.required, ['id', 'type']);
   });
 });

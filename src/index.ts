@@ -5,6 +5,7 @@ import { DeleteObjectsCommand, GetObjectCommand, S3Client, paginateListObjectsV2
 import type { DeletedObject, ObjectCannedACL, S3ClientConfig, _Error as S3DeleteError } from '@aws-sdk/client-s3';
 import { Upload } from '@aws-sdk/lib-storage';
 import { Executor } from '@runnerty/module-core';
+import type { EndOptions } from '@runnerty/module-core';
 
 /** The params of a process and the config of the executor (see schema.json), interpreted. */
 interface S3Params {
@@ -52,7 +53,19 @@ const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\/]
 const patternToRegExp = (pattern: string): RegExp =>
   new RegExp('^' + pattern.split('*').map(escapeRegExp).join('[^/]*') + '$');
 
+/**
+ * One execution of the process: a retry is another one. A killed execution is marked as ended and its requests
+ * are aborted, so what it was doing neither goes on nor ends the process (or the retry that follows) later.
+ */
+interface Attempt {
+  ended: boolean;
+  abort: AbortController;
+}
+
 class s3Executor extends Executor<S3Params> {
+  /** The execution that is running (or the last one). */
+  attempt?: Attempt;
+
   /** The client of the SDK for the config of the executor. */
   createClient(params: S3Params): S3Client {
     const config: S3ClientConfig = {
@@ -76,12 +89,14 @@ class s3Executor extends Executor<S3Params> {
 
   override async exec(params: S3Params): Promise<void> {
     // Everything of an execution is in this call: a retry, which is another call, starts as the first one did.
+    const attempt: Attempt = { ended: false, abort: new AbortController() };
+    this.attempt = attempt;
     if (!params.bucket) {
-      this.endWithError('S3 bucket is not defined.');
+      this.endWithError('S3 bucket is not defined.', attempt);
       return;
     }
 
-    let action: (client: S3Client, params: S3Params) => Promise<unknown>;
+    let action: (client: S3Client, params: S3Params, attempt: Attempt) => Promise<unknown>;
     let errorPrefix: string;
     switch (params.method) {
       case 'upload':
@@ -97,26 +112,40 @@ class s3Executor extends Executor<S3Params> {
         errorPrefix = 'S3 download file Error';
         break;
       default:
-        this.endWithError(`S3 method not accepted: ${params.method}`);
+        this.endWithError(`S3 method not accepted: ${params.method}`, attempt);
         return;
     }
 
     const client = this.createClient(params);
     let data: unknown;
     try {
-      data = await action(client, params);
+      data = await action(client, params, attempt);
     } catch (err) {
-      this.endWithError(err instanceof S3ExecutorError ? err.message : `${errorPrefix}: ${err}`);
+      this.endWithError(err instanceof S3ExecutorError ? err.message : `${errorPrefix}: ${err}`, attempt);
       return;
     } finally {
       client.destroy();
     }
+    // (a killed execution was ended by kill)
+    if (attempt.ended) return;
+    attempt.ended = true;
     this.end({ end: 'end', data_output: data as Record<string, unknown> | undefined });
   }
 
-  async upload(client: S3Client, params: S3Params): Promise<Record<string, unknown>> {
+  /** Killed (its timeout, or its chain stopped): the transfer, or the request, is cut. */
+  override kill(params: S3Params, reason?: unknown, options?: EndOptions): void | Promise<void> {
+    const attempt = this.attempt;
+    if (attempt) {
+      attempt.ended = true;
+      attempt.abort.abort();
+    }
+    return super.kill(params, reason, options);
+  }
+
+  async upload(client: S3Client, params: S3Params, attempt: Attempt): Promise<Record<string, unknown>> {
     const upload = new Upload({
       client,
+      abortController: attempt.abort,
       params: {
         Bucket: params.bucket,
         Key: params.remote_file,
@@ -131,13 +160,25 @@ class s3Executor extends Executor<S3Params> {
     return { ...result, key: result.Key };
   }
 
-  async download(client: S3Client, params: S3Params): Promise<void> {
+  async download(client: S3Client, params: S3Params, attempt: Attempt): Promise<void> {
+    const abortSignal = attempt.abort.signal;
+    const file = params.local_file as string;
     // The object first: if it is not there, no local file is created.
-    const object = await client.send(new GetObjectCommand({ Bucket: params.bucket, Key: params.remote_file }));
-    await pipeline(object.Body as NodeJS.ReadableStream, fs.createWriteStream(params.local_file as string));
+    const object = await client.send(new GetObjectCommand({ Bucket: params.bucket, Key: params.remote_file }), {
+      abortSignal
+    });
+    try {
+      await pipeline(object.Body as NodeJS.ReadableStream, fs.createWriteStream(file), { signal: abortSignal });
+    } catch (err) {
+      // A download cut in the middle (or killed) leaves no file: a part of it would be taken as the whole.
+      // (unless a retry has started by now: the file is the one that it is writing)
+      if (this.attempt === attempt) fs.rmSync(file, { force: true });
+      throw err;
+    }
   }
 
-  async delete(client: S3Client, params: S3Params): Promise<DeleteResult | undefined> {
+  async delete(client: S3Client, params: S3Params, attempt: Attempt): Promise<DeleteResult | undefined> {
+    const abortSignal = attempt.abort.signal;
     const remotePath = params.remote_path;
     let keys: string[];
     if (typeof remotePath === 'string' && isPattern(remotePath)) {
@@ -150,7 +191,11 @@ class s3Executor extends Executor<S3Params> {
     const result: DeleteResult = { Deleted: [], Errors: [] };
     for (let i = 0; i < keys.length; i += MAX_KEYS_PER_DELETE) {
       const objects = keys.slice(i, i + MAX_KEYS_PER_DELETE).map(Key => ({ Key }));
-      const res = await client.send(new DeleteObjectsCommand({ Bucket: params.bucket, Delete: { Objects: objects } }));
+      // (a killed deletion does not go on with the next files)
+      abortSignal.throwIfAborted();
+      const res = await client.send(new DeleteObjectsCommand({ Bucket: params.bucket, Delete: { Objects: objects } }), {
+        abortSignal
+      });
       result.Deleted.push(...(res.Deleted || []));
       result.Errors.push(...(res.Errors || []));
     }
@@ -180,7 +225,10 @@ class s3Executor extends Executor<S3Params> {
     return keys;
   }
 
-  endWithError(message: string): void {
+  endWithError(message: string, attempt: Attempt): void {
+    // (a killed execution was ended by kill)
+    if (attempt.ended) return;
+    attempt.ended = true;
     this.end({ end: 'error', messageLog: message, err_output: message });
   }
 }

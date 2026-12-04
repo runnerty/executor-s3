@@ -34,6 +34,8 @@ export class FakeS3 {
   denied = new Set<string>();
   /** The next requests that fail, with AccessDenied (403, which the SDK does not retry). */
   failNext = 0;
+  /** How the next objects are served: half of each one, and the rest `ms` later ('cut': the connection is cut). */
+  slowObjects: (number | 'cut')[] = [];
   private uploads = new Map<string, Map<number, Buffer>>();
   private server = http.createServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -117,7 +119,17 @@ export class FakeS3 {
       const object = bucket.get(key);
       if (!object) return error(404, 'NoSuchKey', 'The specified key does not exist.');
       res.writeHead(200, { 'content-length': object.length, etag: '"etag"' });
-      res.end(object);
+      const slow = this.slowObjects.shift();
+      if (slow === undefined) {
+        res.end(object);
+        return;
+      }
+      const half = Math.floor(object.length / 2);
+      res.write(object.subarray(0, half));
+      setTimeout(
+        () => (slow === 'cut' ? res.destroy() : !res.destroyed && res.end(object.subarray(half))),
+        slow === 'cut' ? 30 : slow
+      );
       return;
     }
     if (req.method === 'GET' && query.get('list-type') === '2') {
