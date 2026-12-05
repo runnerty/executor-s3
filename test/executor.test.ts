@@ -1,5 +1,6 @@
 import { test, describe, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -26,10 +27,13 @@ beforeEach(() => {
   s3.bucket('my-bucket');
   s3.requests = [];
   s3.denied.clear();
+  s3.deniedPuts.clear();
+  s3.info.clear();
   s3.failNext = 0;
   s3.slowObjects = [];
   s3.delays = [];
   s3.received = 0;
+  s3.maxInFlight = 0;
   s3.maxKeys = 1000;
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'runnerty-s3-test-'));
 });
@@ -120,7 +124,7 @@ describe('upload', () => {
     assert.equal(output.Bucket, 'my-bucket');
     assert.equal(output.Key, 'dir_one/dir_two/test_up.txt');
     assert.equal(output.key, 'dir_one/dir_two/test_up.txt');
-    assert.equal(output.ETag, '"etag-of-put"');
+    assert.equal(output.ETag, '"5d41402abc4b2a76b9719d911017c592"');
     assert.equal(output.$metadata, undefined);
   });
 
@@ -173,6 +177,291 @@ describe('upload', () => {
     assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
     assert.match(process.err_output, /^S3 upload file Error: .*ENOENT/);
     assert.deepEqual(remaining(), []);
+  });
+});
+
+// A folder: its files, under a prefix, with the type of their extension. Only what is not in S3 as it is.
+describe('upload of a folder', () => {
+  /** A folder of the test, with these files (by their path from it). */
+  const folder = (files: Record<string, string | Buffer>, name = 'site'): string => {
+    const root = path.join(tmpDir, name);
+    for (const [relative, content] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(root, relative)), { recursive: true });
+      fs.writeFileSync(path.join(root, relative), content);
+    }
+    fs.mkdirSync(root, { recursive: true });
+    return root;
+  };
+  const info = (key: string) => s3.info.get(`my-bucket/${key}`);
+  const puts = (): string[] =>
+    s3.requests
+      .filter(r => r.method === 'PUT' && !r.query.has('partNumber'))
+      .map(r => decodeURIComponent(r.path.replace('/my-bucket/', '')))
+      .sort();
+  const md5 = (content: string | Buffer, encoding: 'hex' | 'base64') =>
+    crypto.createHash('md5').update(content).digest(encoding);
+
+  test('its files and the ones of its subfolders, under the prefix, with the type of their extension', async () => {
+    const local_path = folder({
+      'index.html': '<html></html>',
+      'sitemaps/news.xml': '<urlset/>',
+      'fonts/body.woff2': 'woff2',
+      'notes.unknown-extension': 'x'
+    });
+    const { settled, state, process } = run({
+      method: 'upload',
+      local_path,
+      remote_path: 'portal',
+      CacheControl: 'max-age=180'
+    });
+    assert.equal(await settled, 'resolved');
+    assert.deepEqual(state, { ended: 1, errored: 0, retried: 0 });
+    assert.deepEqual(remaining(), [
+      'portal/fonts/body.woff2',
+      'portal/index.html',
+      'portal/notes.unknown-extension',
+      'portal/sitemaps/news.xml'
+    ]);
+    assert.equal(info('portal/index.html')?.contentType, 'text/html; charset=utf-8');
+    assert.equal(info('portal/sitemaps/news.xml')?.contentType, 'application/xml');
+    assert.equal(info('portal/fonts/body.woff2')?.contentType, 'font/woff2');
+    for (const key of remaining()) assert.equal(info(key)?.cacheControl, 'max-age=180');
+    // (its MD5, as rclone keeps it)
+    assert.equal(info('portal/index.html')?.metadata.md5chksum, md5('<html></html>', 'base64'));
+    const bytes = 13 + 9 + 5 + 1;
+    assert.deepEqual(JSON.parse(process.data_output), {
+      bucket: 'my-bucket',
+      prefix: 'portal/',
+      files: 4,
+      uploaded: 4,
+      skipped: 0,
+      bytes
+    });
+    assert.deepEqual(process.extra_output, {
+      PROCESS_EXEC_FILES: 4,
+      PROCESS_EXEC_UPLOADED: 4,
+      PROCESS_EXEC_SKIPPED: 0,
+      PROCESS_EXEC_BYTES: bytes
+    });
+  });
+
+  test('without remote_path, at the root of the bucket; a prefix with its slashes is the same', async () => {
+    const local_path = folder({ 'a.txt': 'a' });
+    assert.equal(await run({ method: 'upload', local_path }).settled, 'resolved');
+    assert.equal(await run({ method: 'upload', local_path, remote_path: '/in/' }).settled, 'resolved');
+    assert.deepEqual(remaining(), ['a.txt', 'in/a.txt']);
+  });
+
+  test('include and exclude: a pattern without / is of the name, in any folder; with /, of the path', async () => {
+    const local_path = folder({
+      'sitemap.xml': 'x',
+      'posts/2026.xml': 'x',
+      'google-news.xml': 'x',
+      'msn-feed.xml': 'x',
+      'robots.txt': 'x'
+    });
+    const { settled } = run({
+      method: 'upload',
+      local_path,
+      remote_path: 'sitemaps/',
+      include: ['*.xml'],
+      exclude: ['google-news.xml', 'msn-feed.xml']
+    });
+    assert.equal(await settled, 'resolved');
+    assert.deepEqual(remaining(), ['sitemaps/posts/2026.xml', 'sitemaps/sitemap.xml']);
+
+    s3.bucket('my-bucket').clear();
+    const other = folder(
+      {
+        'assets/img/a.png': 'x',
+        'assets/b.png': 'x',
+        'main.css': 'x',
+        'lib/app.js': 'x',
+        'lib/app.js.map': 'x',
+        'fonts/a.woff2': 'x',
+        'old/fonts/b.woff2': 'x',
+        'a?b.txt': 'x'
+      },
+      'other'
+    );
+    const second = run({
+      method: 'upload',
+      local_path: other,
+      include: ['assets/**', '*.{css,js}', 'fonts/*.woff2', 'a?b.txt'],
+      exclude: 'assets/img/**'
+    });
+    assert.equal(await second.settled, 'resolved');
+    assert.deepEqual(remaining(), ['a?b.txt', 'assets/b.png', 'fonts/a.woff2', 'lib/app.js', 'main.css']);
+  });
+
+  // The fonts with other headers, in the same upload: two uploads of the same folder, the second with
+  // --size-only, leave the fonts as the first one uploaded them (they are already there, with the same size).
+  test('rules: the headers of the files that match the first rule that matches', async () => {
+    const local_path = folder({ 'index.html': 'x', 'fonts/a.woff2': 'x', 'fonts/b.ttf': 'x' });
+    const { settled } = run({
+      method: 'upload',
+      local_path,
+      CacheControl: 'max-age=180',
+      rules: [
+        { match: 'fonts/*.woff2', CacheControl: 'max-age=31536000', ContentType: 'font/woff2' },
+        { match: ['fonts/*'], CacheControl: 'max-age=86400' }
+      ]
+    });
+    assert.equal(await settled, 'resolved');
+    assert.deepEqual(
+      remaining().map(key => [key, info(key)?.cacheControl, info(key)?.contentType]),
+      [
+        ['fonts/a.woff2', 'max-age=31536000', 'font/woff2'],
+        ['fonts/b.ttf', 'max-age=86400', 'font/ttf'],
+        ['index.html', 'max-age=180', 'text/html; charset=utf-8']
+      ]
+    );
+  });
+
+  test('what is already in S3 as it is is not uploaded again: only what changed', async () => {
+    const local_path = folder({ 'a.html': 'first', 'b.html': 'same', 'c.html': 'same too' });
+    assert.equal(await run({ method: 'upload', local_path }).settled, 'resolved');
+    fs.writeFileSync(path.join(local_path, 'a.html'), 'second');
+    fs.writeFileSync(path.join(local_path, 'd.html'), 'new');
+    s3.requests = [];
+    const { settled, process } = run({ method: 'upload', local_path });
+    assert.equal(await settled, 'resolved');
+    assert.deepEqual(puts(), ['a.html', 'd.html']);
+    assert.equal(s3.bucket('my-bucket').get('a.html')?.toString(), 'second');
+    assert.deepEqual(process.extra_output, {
+      PROCESS_EXEC_FILES: 4,
+      PROCESS_EXEC_UPLOADED: 2,
+      PROCESS_EXEC_SKIPPED: 2,
+      PROCESS_EXEC_BYTES: 9
+    });
+  });
+
+  test('a file of S3 is the same by its ETag, or by the MD5 that rclone keeps when it is of parts', async () => {
+    const local_path = folder({ 'put.html': 'put whole', 'parts.html': 'put in parts', 'other.html': 'local' });
+    s3.bucket('my-bucket').set('put.html', Buffer.from('put whole'));
+    s3.bucket('my-bucket').set('parts.html', Buffer.from('put in parts'));
+    s3.info.set('my-bucket/parts.html', {
+      metadata: { md5chksum: md5('put in parts', 'base64') },
+      etag: '"0123456789abcdef0123456789abcdef-2"'
+    });
+    // (the same size, another content)
+    s3.bucket('my-bucket').set('other.html', Buffer.from('LOCAL'));
+    const { settled, process } = run({ method: 'upload', local_path });
+    assert.equal(await settled, 'resolved');
+    assert.deepEqual(puts(), ['other.html']);
+    assert.equal(process.extra_output.PROCESS_EXEC_SKIPPED, 2);
+  });
+
+  test('compare: size takes a file of the same size as the same one, and none uploads everything', async () => {
+    const local_path = folder({ 'a.txt': 'local', 'b.txt': 'longer here' });
+    s3.bucket('my-bucket').set('a.txt', Buffer.from('LOCAL'));
+    s3.bucket('my-bucket').set('b.txt', Buffer.from('short'));
+    assert.equal(await run({ method: 'upload', local_path, compare: 'size' }).settled, 'resolved');
+    assert.deepEqual(puts(), ['b.txt']);
+    assert.equal(s3.bucket('my-bucket').get('a.txt')?.toString(), 'LOCAL');
+
+    s3.requests = [];
+    assert.equal(await run({ method: 'upload', local_path, compare: 'none' }).settled, 'resolved');
+    assert.deepEqual(puts(), ['a.txt', 'b.txt']);
+    assert.equal(s3.requests.filter(r => r.method === 'HEAD').length, 0);
+  });
+
+  test('a big file goes in parts, with its MD5, and the next upload knows it', async () => {
+    const content = Buffer.alloc(12 * 1024 * 1024, 'abcdefghij');
+    const local_path = folder({ 'big.bin': content });
+    assert.equal(await run({ method: 'upload', local_path }).settled, 'resolved');
+    assert.ok(s3.bucket('my-bucket').get('big.bin')?.equals(content));
+    assert.equal(info('big.bin')?.metadata.md5chksum, md5(content, 'base64'));
+    s3.requests = [];
+    const { settled, process } = run({ method: 'upload', local_path });
+    assert.equal(await settled, 'resolved');
+    assert.deepEqual(process.extra_output, {
+      PROCESS_EXEC_FILES: 1,
+      PROCESS_EXEC_UPLOADED: 0,
+      PROCESS_EXEC_SKIPPED: 1,
+      PROCESS_EXEC_BYTES: 0
+    });
+    assert.equal(s3.requests.filter(r => r.method !== 'HEAD').length, 0);
+  });
+
+  test('a file that fails does not stop the others: the process fails with it, and a retry only sends it', async () => {
+    const local_path = folder({ 'a.txt': 'a', 'b.txt': 'b', 'c.txt': 'c' });
+    s3.deniedPuts.add('out/b.txt');
+    const first = run({ method: 'upload', local_path, remote_path: 'out' });
+    assert.equal(await first.settled, 'rejected');
+    assert.deepEqual(first.state, { ended: 0, errored: 1, retried: 0 });
+    assert.equal(
+      first.process.err_output,
+      'S3 upload folder Error: 1 of 3 files could not be uploaded (2 uploaded, 0 already in S3): out/b.txt (Access Denied)'
+    );
+    assert.deepEqual(remaining(), ['out/a.txt', 'out/c.txt']);
+
+    s3.deniedPuts.clear();
+    s3.requests = [];
+    const second = run({ method: 'upload', local_path, remote_path: 'out' });
+    assert.equal(await second.settled, 'resolved');
+    assert.deepEqual(puts(), ['out/b.txt']);
+  });
+
+  test('no more files at a time than concurrency', async () => {
+    const local_path = folder(Object.fromEntries(Array.from({ length: 8 }, (_, i) => [`f${i}.txt`, `${i}`])));
+    s3.delays = Array(8).fill(40);
+    const { settled } = run({ method: 'upload', local_path, compare: 'none', concurrency: '3' });
+    assert.equal(await settled, 'resolved');
+    assert.equal(remaining().length, 8);
+    assert.equal(s3.maxInFlight, 3);
+  });
+
+  test('a folder with nothing to upload ends well, with no files', async () => {
+    const local_path = folder({ 'a.txt': 'a' });
+    const { settled, process } = run({ method: 'upload', local_path, include: '*.xml' });
+    assert.equal(await settled, 'resolved');
+    assert.deepEqual(process.extra_output, {
+      PROCESS_EXEC_FILES: 0,
+      PROCESS_EXEC_UPLOADED: 0,
+      PROCESS_EXEC_SKIPPED: 0,
+      PROCESS_EXEC_BYTES: 0
+    });
+  });
+
+  test('a local_path that is not a folder, a concurrency or a compare that are not valid fail the process', async () => {
+    const file = localFile('a.txt', 'a');
+    const cases: [Record<string, unknown>, string][] = [
+      [
+        { local_path: path.join(tmpDir, 'missing') },
+        `S3 upload folder Error: ${path.join(tmpDir, 'missing')} is not a folder.`
+      ],
+      [{ local_path: file }, `S3 upload folder Error: ${file} is not a folder.`],
+      [
+        { local_path: tmpDir, concurrency: 0 },
+        'S3 upload folder Error: concurrency must be a whole number from 1 to 256: 0'
+      ],
+      [
+        { local_path: tmpDir, concurrency: 'many' },
+        'S3 upload folder Error: concurrency must be a whole number from 1 to 256: many'
+      ],
+      [{ local_path: tmpDir, compare: 'date' }, 'S3 upload folder Error: compare must be checksum, size or none: date']
+    ];
+    for (const [exec, message] of cases) {
+      const { settled, process } = run({ method: 'upload', ...exec });
+      assert.equal(await settled, 'rejected');
+      assert.equal(process.err_output, message);
+    }
+    assert.deepEqual(remaining(), []);
+  });
+
+  test('a killed upload of a folder sends no more files', async () => {
+    const local_path = folder(Object.fromEntries(Array.from({ length: 6 }, (_, i) => [`f${i}.txt`, `${i}`])));
+    s3.delays = Array(6).fill(300);
+    const { executor, state, settled } = run({ method: 'upload', local_path, compare: 'none', concurrency: 2 });
+    for (let i = 0; i < 100 && s3.received < 2; i++) await sleep(20);
+    assert.equal(s3.received, 2);
+    await executor.killMain('timeout', { end: 'error' });
+    assert.equal(await settled, 'rejected');
+    await sleep(500);
+    assert.equal(s3.received, 2);
+    assert.deepEqual(remaining(), []);
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
   });
 });
 

@@ -1,3 +1,4 @@
+import crypto = require('crypto');
 import fs = require('fs');
 import path = require('path');
 import { pipeline } from 'stream/promises';
@@ -5,9 +6,11 @@ import {
   AbortMultipartUploadCommand,
   DeleteObjectsCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   S3Client,
   paginateListObjectsV2
 } from '@aws-sdk/client-s3';
+import mime = require('mime-types');
 import type { DeletedObject, ObjectCannedACL, S3ClientConfig, _Error as S3DeleteError } from '@aws-sdk/client-s3';
 import { Upload } from '@aws-sdk/lib-storage';
 import { Executor } from '@runnerty/module-core';
@@ -28,12 +31,48 @@ interface S3Params {
   method?: string;
   local_file?: string;
   remote_file?: string;
-  /** What `delete` deletes: a key, a list of keys or a pattern of names (`folder/*.txt`). */
+  /**
+   * What `delete` deletes: a key, a list of keys or a pattern of names (`folder/*.txt`). Of an upload of a folder:
+   * the prefix of its keys (`sitemaps/`).
+   */
   remote_path?: string | string[];
+  /** The folder that an upload uploads, with its subfolders. */
+  local_path?: string;
+  /** Of an upload of a folder: the files that are uploaded (all, without it) and the ones that are not. */
+  include?: string | string[];
+  exclude?: string | string[];
+  /** Of an upload of a folder: the headers of the files that match a pattern (the first rule that matches). */
+  rules?: Rule[];
+  /** Of an upload of a folder: files at a time. */
+  concurrency?: number | string;
+  /** Of an upload of a folder: how a file is known to be already in S3 (and is not uploaded again). */
+  compare?: 'checksum' | 'size' | 'none';
   /** The canned ACL of an upload (`ACL` is also read, as 3.x did). */
   acl?: string;
   ACL?: string;
+  /** Of an upload. Without it, the type of the extension of the file. */
   ContentType?: string;
+  CacheControl?: string;
+}
+
+/** The headers of the files of an upload of a folder that match a pattern. */
+interface Rule {
+  match: string | string[];
+  ContentType?: string;
+  CacheControl?: string;
+}
+
+/** What an upload of a folder gives: what it uploaded, and what was already in S3. */
+interface FolderResult {
+  bucket: string;
+  prefix: string;
+  /** Files of the folder to upload (the ones that include and exclude leave). */
+  files: number;
+  /** Files uploaded, and their bytes. */
+  uploaded: number;
+  bytes: number;
+  /** Files that were already in S3, as they are: not uploaded. */
+  skipped: number;
 }
 
 /** What `delete` gives as its data: the keys that were deleted and the ones that could not be. */
@@ -44,6 +83,19 @@ interface DeleteResult {
 
 /** S3 does not take more keys in one request to delete. */
 const MAX_KEYS_PER_DELETE = 1000;
+
+/** Files at a time of an upload of a folder, without `concurrency`. */
+const DEFAULT_CONCURRENCY = 32;
+const MAX_CONCURRENCY = 256;
+
+/** The failures that the message of an upload of a folder names (the rest are counted). */
+const NAMED_FAILURES = 10;
+
+/**
+ * The metadata where the MD5 of a file is kept (as base64), as rclone keeps it: the ETag of a file uploaded in
+ * parts is not its MD5, and a file that rclone uploaded is known as it is.
+ */
+const MD5_METADATA = 'md5chksum';
 
 /** A failure that ends the process with its message as it is. */
 class S3ExecutorError extends Error {}
@@ -60,6 +112,79 @@ const patternToRegExp = (pattern: string): RegExp =>
   new RegExp('^' + pattern.split('*').map(escapeRegExp).join('[^/]*') + '$');
 
 /**
+ * A pattern of the files of a folder (include, exclude, rules): `*` is any text of a name, `?` one character,
+ * `**` any number of folders (`assets/**`) and `{a,b}` any of its options. A pattern without `/` is of the name of
+ * the file, in any folder (`*.xml`); with `/`, of its path from the folder (`fonts/*.woff2`).
+ */
+function fileMatcher(pattern: string): (relative: string) => boolean {
+  const ofPath = pattern.includes('/');
+  let source = '';
+  const text = pattern.replace(/^\//, '');
+  for (let i = 0; i < text.length; i++) {
+    const char = text[i];
+    if (text.startsWith('**/', i)) {
+      source += '(?:.*/)?';
+      i += 2;
+    } else if (text.startsWith('**', i)) {
+      source += '.*';
+      i += 1;
+    } else if (char === '*') source += '[^/]*';
+    else if (char === '?') source += '[^/]';
+    else if (char === '{' && text.indexOf('}', i) > i) {
+      const end = text.indexOf('}', i);
+      source +=
+        '(?:' +
+        text
+          .slice(i + 1, end)
+          .split(',')
+          .map(escapeRegExp)
+          .join('|') +
+        ')';
+      i = end;
+    } else source += escapeRegExp(char);
+  }
+  const regExp = new RegExp(`^${source}$`);
+  return relative => regExp.test(ofPath ? relative : path.posix.basename(relative));
+}
+
+/** A list of patterns: whether a file matches any of them. */
+function filesMatcher(patterns: string | string[] | undefined): ((relative: string) => boolean) | undefined {
+  const list = ([] as (string | undefined)[]).concat(patterns).filter((item): item is string => !!item);
+  if (!list.length) return undefined;
+  const matchers = list.map(fileMatcher);
+  return relative => matchers.some(matches => matches(relative));
+}
+
+/** The type of a file by its extension, as `aws s3 cp` and rclone send it (undefined: S3 gives its default). */
+const contentTypeOf = (file: string): string | undefined => mime.contentType(path.extname(file)) || undefined;
+
+/** The MD5 of a file, as hex (the ETag of S3) and as base64 (the metadata of rclone). */
+async function md5Of(file: string, signal: AbortSignal): Promise<{ hex: string; base64: string }> {
+  const hash = crypto.createHash('md5');
+  for await (const chunk of fs.createReadStream(file, { signal })) hash.update(chunk as Buffer);
+  const digest = hash.digest();
+  return { hex: digest.toString('hex'), base64: digest.toString('base64') };
+}
+
+/** The files of a folder and of its subfolders, by their path from it (with `/`). A link to a folder is not followed. */
+async function filesOf(folder: string): Promise<{ file: string; relative: string; size: number }[]> {
+  const found: { file: string; relative: string; size: number }[] = [];
+  const walk = async (dir: string, relative: string): Promise<void> => {
+    for (const entry of await fs.promises.readdir(dir, { withFileTypes: true })) {
+      const file = path.join(dir, entry.name);
+      const name = relative ? `${relative}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) await walk(file, name);
+      else if (entry.isFile() || entry.isSymbolicLink()) {
+        const stat = await fs.promises.stat(file).catch(() => undefined);
+        if (stat?.isFile()) found.push({ file, relative: name, size: stat.size });
+      }
+    }
+  };
+  await walk(folder, '');
+  return found.sort((a, b) => (a.relative < b.relative ? -1 : a.relative > b.relative ? 1 : 0));
+}
+
+/**
  * One execution of the process: a retry is another one. A killed execution is marked as ended and its requests
  * are aborted, so what it was doing neither goes on nor ends the process (or the retry that follows) later.
  */
@@ -72,8 +197,8 @@ class s3Executor extends Executor<S3Params> {
   /** The execution that is running (or the last one). */
   attempt?: Attempt;
 
-  /** The client of the SDK for the config of the executor. */
-  createClient(params: S3Params): S3Client {
+  /** The client of the SDK for the config of the executor. `sockets`: connections at a time (50 by default). */
+  createClient(params: S3Params, sockets?: number): S3Client {
     const config: S3ClientConfig = {
       region: params.region,
       // As the SDK v2 did: the request of a bucket of another region goes to its region.
@@ -90,6 +215,9 @@ class s3Executor extends Executor<S3Params> {
     if (params.forcePathStyle !== undefined) {
       config.forcePathStyle = params.forcePathStyle === true || params.forcePathStyle === 'true';
     }
+    if (sockets && sockets > 50) {
+      config.requestHandler = { httpAgent: { maxSockets: sockets }, httpsAgent: { maxSockets: sockets } };
+    }
     return new S3Client(config);
   }
 
@@ -104,10 +232,20 @@ class s3Executor extends Executor<S3Params> {
 
     let action: (client: S3Client, params: S3Params, attempt: Attempt) => Promise<unknown>;
     let errorPrefix: string;
+    let sockets: number | undefined;
     switch (params.method) {
       case 'upload':
-        action = this.upload.bind(this);
-        errorPrefix = 'S3 upload file Error';
+        if (params.local_path !== undefined && params.local_path !== '') {
+          const concurrency = this.concurrencyOf(params, attempt);
+          if (concurrency === undefined) return;
+          action = this.uploadFolder.bind(this);
+          errorPrefix = 'S3 upload folder Error';
+          // (an upload of a file in parts sends 4 parts at a time)
+          sockets = concurrency * 4;
+        } else {
+          action = this.upload.bind(this);
+          errorPrefix = 'S3 upload file Error';
+        }
         break;
       case 'delete':
         action = this.delete.bind(this);
@@ -122,7 +260,7 @@ class s3Executor extends Executor<S3Params> {
         return;
     }
 
-    const client = this.createClient(params);
+    const client = this.createClient(params, sockets);
     // Every request of the client is cut by the kill, also the ones that the SDK sends by itself: the PutObject
     // of lib-storage (a file of one part) and its parts go without an abort signal, and when `destroy` cut their
     // connection the SDK took it as an error of the network and sent them again, after the kill. Except the one
@@ -135,6 +273,8 @@ class s3Executor extends Executor<S3Params> {
     let data: unknown;
     try {
       data = await action(client, params, attempt);
+      // (killed meanwhile: what the action did is not its result)
+      if (attempt.ended) return;
     } catch (err) {
       this.endWithError(err instanceof S3ExecutorError ? err.message : `${errorPrefix}: ${err}`, attempt);
       return;
@@ -144,7 +284,29 @@ class s3Executor extends Executor<S3Params> {
     // (a killed execution was ended by kill)
     if (attempt.ended) return;
     attempt.ended = true;
-    this.end({ end: 'end', data_output: data as Record<string, unknown> | undefined });
+    // An upload of a folder gives its counts as values too: PROCESS_EXEC_FILES, PROCESS_EXEC_UPLOADED...
+    const extra = params.method === 'upload' && params.local_path ? (data as FolderResult) : undefined;
+    this.end({
+      end: 'end',
+      data_output: data as Record<string, unknown> | undefined,
+      ...(extra && {
+        extra_output: { files: extra.files, uploaded: extra.uploaded, skipped: extra.skipped, bytes: extra.bytes }
+      })
+    });
+  }
+
+  /** The `concurrency` of an upload of a folder, or undefined when it is not valid (the process has failed). */
+  concurrencyOf(params: S3Params, attempt: Attempt): number | undefined {
+    if (params.concurrency === undefined || params.concurrency === '') return DEFAULT_CONCURRENCY;
+    const concurrency = Number(params.concurrency);
+    if (!Number.isInteger(concurrency) || concurrency < 1 || concurrency > MAX_CONCURRENCY) {
+      this.endWithError(
+        `S3 upload folder Error: concurrency must be a whole number from 1 to ${MAX_CONCURRENCY}: ${params.concurrency}`,
+        attempt
+      );
+      return undefined;
+    }
+    return concurrency;
   }
 
   /** Killed (its timeout, or its chain stopped): the transfer, or the request, is cut. */
@@ -166,13 +328,123 @@ class s3Executor extends Executor<S3Params> {
         Key: params.remote_file,
         Body: fs.createReadStream(params.local_file as string),
         ACL: (params.acl || params.ACL || undefined) as ObjectCannedACL | undefined,
-        ContentType: params.ContentType || undefined
+        // (the type of the name that it gets in S3, or of the local one)
+        ContentType:
+          params.ContentType ||
+          contentTypeOf(params.remote_file || '') ||
+          contentTypeOf(params.local_file || '') ||
+          undefined,
+        CacheControl: params.CacheControl || undefined
       }
     });
     const result: Record<string, unknown> = { ...(await upload.done()) };
     // As the SDK v2 gave it: without the metadata of the request, and with `key` too.
     delete result.$metadata;
     return { ...result, key: result.Key };
+  }
+
+  /**
+   * Uploads the files of a folder, `concurrency` at a time, with the keys of their paths after the prefix of
+   * `remote_path`. A file that is already in S3 as it is (`compare`) is not uploaded again: a retry, or the next
+   * upload of a folder that changes in part, only sends what changed. The failures of some files do not stop the
+   * others: the process fails at the end, with them.
+   */
+  async uploadFolder(client: S3Client, params: S3Params, attempt: Attempt): Promise<FolderResult> {
+    const signal = attempt.abort.signal;
+    const folder = params.local_path as string;
+    const stat = await fs.promises.stat(folder).catch(() => undefined);
+    if (!stat?.isDirectory()) throw new S3ExecutorError(`S3 upload folder Error: ${folder} is not a folder.`);
+    const compare = params.compare || 'checksum';
+    if (!['checksum', 'size', 'none'].includes(compare)) {
+      throw new S3ExecutorError(`S3 upload folder Error: compare must be checksum, size or none: ${compare}`);
+    }
+    const concurrency = this.concurrencyOf(params, attempt) as number;
+    const remotePath = typeof params.remote_path === 'string' ? params.remote_path : '';
+    const prefix = remotePath.replace(/^\/+/, '').replace(/\/*$/, remotePath.replace(/^\/+/, '') ? '/' : '');
+    const included = filesMatcher(params.include);
+    const excluded = filesMatcher(params.exclude);
+    const rules = (Array.isArray(params.rules) ? params.rules : [])
+      .filter(rule => rule && typeof rule === 'object')
+      .map(rule => ({ rule, matches: filesMatcher(rule.match) }));
+    const acl = (params.acl || params.ACL || undefined) as ObjectCannedACL | undefined;
+
+    const files = (await filesOf(folder)).filter(
+      ({ relative }) => (!included || included(relative)) && !excluded?.(relative)
+    );
+    const result: FolderResult = {
+      bucket: params.bucket as string,
+      prefix,
+      files: files.length,
+      uploaded: 0,
+      skipped: 0,
+      bytes: 0
+    };
+    const failures: string[] = [];
+
+    const send = async ({ file, relative, size }: (typeof files)[number]): Promise<void> => {
+      const key = prefix + relative;
+      const md5 = compare === 'checksum' ? await md5Of(file, signal) : undefined;
+      if (compare !== 'none') {
+        let head;
+        try {
+          head = await client.send(new HeadObjectCommand({ Bucket: params.bucket, Key: key }), { abortSignal: signal });
+        } catch (err) {
+          if ((err as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode !== 404) throw err;
+        }
+        const same =
+          head &&
+          head.ContentLength === size &&
+          (compare === 'size' ||
+            head.Metadata?.[MD5_METADATA] === md5?.base64 ||
+            head.ETag?.replace(/"/g, '') === md5?.hex);
+        if (same) {
+          result.skipped++;
+          return;
+        }
+      }
+      const rule = rules.find(({ matches }) => matches?.(relative))?.rule;
+      await new Upload({
+        client,
+        abortController: attempt.abort,
+        params: {
+          Bucket: params.bucket,
+          Key: key,
+          Body: fs.createReadStream(file),
+          ACL: acl,
+          ContentType: rule?.ContentType || params.ContentType || contentTypeOf(file),
+          CacheControl: rule?.CacheControl || params.CacheControl || undefined,
+          Metadata: md5 ? { [MD5_METADATA]: md5.base64 } : undefined
+        }
+      }).done();
+      result.uploaded++;
+      result.bytes += size;
+    };
+
+    // `concurrency` files at a time, in the order of their paths.
+    let next = 0;
+    const worker = async (): Promise<void> => {
+      while (next < files.length && !signal.aborted) {
+        const item = files[next++];
+        try {
+          await send(item);
+        } catch (err) {
+          if (signal.aborted) return;
+          failures.push(`${prefix + item.relative} (${(err as Error).message || err})`);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(concurrency, files.length) }, worker));
+    signal.throwIfAborted();
+
+    if (failures.length) {
+      const named = failures.slice(0, NAMED_FAILURES).join(', ');
+      const more = failures.length > NAMED_FAILURES ? ` and ${failures.length - NAMED_FAILURES} more` : '';
+      throw new S3ExecutorError(
+        `S3 upload folder Error: ${failures.length} of ${files.length} files could not be uploaded ` +
+          `(${result.uploaded} uploaded, ${result.skipped} already in S3): ${named}${more}`
+      );
+    }
+    return result;
   }
 
   async download(client: S3Client, params: S3Params, attempt: Attempt): Promise<void> {

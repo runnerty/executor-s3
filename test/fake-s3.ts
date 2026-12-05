@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 
@@ -20,18 +21,44 @@ const xmlUnescape = (text: string): string =>
     .replace(/&apos;/g, "'")
     .replace(/&amp;/g, '&');
 
+/** What S3 keeps of an object besides its content: its headers and its ETag. */
+export interface ObjectInfo {
+  contentType?: string;
+  cacheControl?: string;
+  acl?: string;
+  metadata: Record<string, string>;
+  etag: string;
+}
+
+/** The headers of a request that S3 keeps with its object. */
+const infoOf = (headers: http.IncomingHttpHeaders, etag: string): ObjectInfo => ({
+  contentType: headers['content-type'],
+  cacheControl: headers['cache-control'],
+  acl: headers['x-amz-acl'] as string | undefined,
+  metadata: Object.fromEntries(
+    Object.entries(headers)
+      .filter(([name]) => name.startsWith('x-amz-meta-'))
+      .map(([name, value]) => [name.slice('x-amz-meta-'.length), String(value)])
+  ),
+  etag
+});
+
 /**
  * A server that answers as S3 does (path style: /bucket/key) to what the executor asks: PutObject, the
- * multipart upload, GetObject, ListObjectsV2 (with pages) and DeleteObjects (at most 1000 keys). The SDK of AWS
- * talks to it as it does to S3.
+ * multipart upload, HeadObject, GetObject, ListObjectsV2 (with pages) and DeleteObjects (at most 1000 keys). The
+ * SDK of AWS talks to it as it does to S3. The ETag of an object put whole is its MD5, as in S3.
  */
 export class FakeS3 {
   buckets = new Map<string, Map<string, Buffer>>();
   requests: SeenRequest[] = [];
   /** Keys of a list page (S3 gives 1000). */
   maxKeys = 1000;
+  /** What S3 keeps of each object besides its content, by bucket and key. */
+  info = new Map<string, ObjectInfo>();
   /** Keys that DeleteObjects does not delete, with AccessDenied. */
   denied = new Set<string>();
+  /** Keys that PutObject refuses, with AccessDenied. */
+  deniedPuts = new Set<string>();
   /** The next requests that fail, with AccessDenied (403, which the SDK does not retry). */
   failNext = 0;
   /** How the next objects are served: half of each one, and the rest `ms` later ('cut': the connection is cut). */
@@ -43,9 +70,15 @@ export class FakeS3 {
   delays: number[] = [];
   /** Requests that have started to arrive (handled or not). */
   received = 0;
+  /** Requests at a time: now, and the most there have been. */
+  inFlight = 0;
+  maxInFlight = 0;
   private uploads = new Map<string, Map<number, Buffer>>();
+  private uploadInfo = new Map<string, http.IncomingHttpHeaders>();
   private server = http.createServer((req, res) => {
     this.received++;
+    this.maxInFlight = Math.max(this.maxInFlight, ++this.inFlight);
+    res.on('close', () => this.inFlight--);
     const delay = this.delays.shift();
     const chunks: Buffer[] = [];
     req.on('data', chunk => chunks.push(chunk));
@@ -105,14 +138,18 @@ export class FakeS3 {
       return;
     }
     if (req.method === 'PUT') {
+      if (this.deniedPuts.has(key)) return error(403, 'AccessDenied', 'Access Denied');
+      const etag = `"${crypto.createHash('md5').update(body).digest('hex')}"`;
       bucket.set(key, body);
-      res.writeHead(200, { etag: '"etag-of-put"' });
+      this.info.set(`${bucketName}/${key}`, infoOf(req.headers, etag));
+      res.writeHead(200, { etag });
       res.end();
       return;
     }
     if (req.method === 'POST' && query.has('uploads')) {
       const uploadId = `upload${this.uploads.size + 1}`;
       this.uploads.set(uploadId, new Map());
+      this.uploadInfo.set(uploadId, req.headers);
       return xml(
         `<InitiateMultipartUploadResult><Bucket>${bucketName}</Bucket><Key>${xmlEscape(key)}</Key><UploadId>${uploadId}</UploadId></InitiateMultipartUploadResult>`
       );
@@ -120,6 +157,10 @@ export class FakeS3 {
     if (req.method === 'POST' && query.has('uploadId')) {
       const parts = this.uploads.get(query.get('uploadId') as string) as Map<number, Buffer>;
       bucket.set(key, Buffer.concat([...parts.keys()].sort((a, b) => a - b).map(n => parts.get(n) as Buffer)));
+      this.info.set(
+        `${bucketName}/${key}`,
+        infoOf(this.uploadInfo.get(query.get('uploadId') as string) || {}, `"etag-of-multipart-${parts.size}"`)
+      );
       return xml(
         `<CompleteMultipartUploadResult><Location>http://s3/${bucketName}/${xmlEscape(key)}</Location><Bucket>${bucketName}</Bucket><Key>${xmlEscape(key)}</Key><ETag>"etag-of-multipart"</ETag></CompleteMultipartUploadResult>`
       );
@@ -127,6 +168,25 @@ export class FakeS3 {
     if (req.method === 'DELETE' && query.has('uploadId')) {
       this.uploads.delete(query.get('uploadId') as string);
       res.writeHead(204);
+      res.end();
+      return;
+    }
+    if (req.method === 'HEAD' && key) {
+      const object = bucket.get(key);
+      if (!object) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      const info = this.info.get(`${bucketName}/${key}`);
+      res.writeHead(200, {
+        'content-length': object.length,
+        etag: info?.etag || `"${crypto.createHash('md5').update(object).digest('hex')}"`,
+        ...(info?.contentType && { 'content-type': info.contentType }),
+        ...Object.fromEntries(
+          Object.entries(info?.metadata || {}).map(([name, value]) => [`x-amz-meta-${name}`, value])
+        )
+      });
       res.end();
       return;
     }

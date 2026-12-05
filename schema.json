@@ -40,7 +40,9 @@
             "bucket-owner-full-control"
           ]
         },
-        "ContentType": { "type": "string" },
+        "ContentType": {
+          "type": "string"
+        },
         "region": {
           "type": "string"
         },
@@ -49,6 +51,16 @@
         },
         "forcePathStyle": {
           "type": ["boolean", "string"]
+        },
+        "CacheControl": {
+          "type": "string"
+        },
+        "concurrency": {
+          "type": ["integer", "string"]
+        },
+        "compare": {
+          "type": "string",
+          "enum": ["checksum", "size", "none"]
         }
       }
     },
@@ -58,10 +70,19 @@
         {
           "required": ["id", "local_file", "remote_file"],
           "properties": {
-            "id": { "type": "string" },
-            "local_file": { "type": "string" },
-            "remote_file": { "type": "string" },
-            "method": { "type": "string", "enum": ["upload", "download"] },
+            "id": {
+              "type": "string"
+            },
+            "local_file": {
+              "type": "string"
+            },
+            "remote_file": {
+              "type": "string"
+            },
+            "method": {
+              "type": "string",
+              "enum": ["upload", "download"]
+            },
             "acl": {
               "type": "string",
               "enum": [
@@ -74,17 +95,133 @@
                 "bucket-owner-full-control"
               ]
             },
-            "ContentType": { "type": "string" },
-            "bucket": { "type": "string" }
+            "ContentType": {
+              "type": "string"
+            },
+            "bucket": {
+              "type": "string"
+            },
+            "CacheControl": {
+              "type": "string"
+            }
+          }
+        },
+        {
+          "required": ["id", "local_path"],
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "local_path": {
+              "type": "string"
+            },
+            "remote_path": {
+              "type": "string"
+            },
+            "method": {
+              "type": "string",
+              "enum": ["upload"]
+            },
+            "include": {
+              "oneOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              ]
+            },
+            "exclude": {
+              "oneOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                }
+              ]
+            },
+            "rules": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["match"],
+                "properties": {
+                  "match": {
+                    "oneOf": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "array",
+                        "items": {
+                          "type": "string"
+                        }
+                      }
+                    ]
+                  },
+                  "ContentType": {
+                    "type": "string"
+                  },
+                  "CacheControl": {
+                    "type": "string"
+                  }
+                }
+              }
+            },
+            "concurrency": {
+              "type": ["integer", "string"]
+            },
+            "compare": {
+              "type": "string",
+              "enum": ["checksum", "size", "none"]
+            },
+            "acl": {
+              "type": "string",
+              "enum": [
+                "private",
+                "public-read",
+                "public-read-write",
+                "authenticated-read",
+                "aws-exec-read",
+                "bucket-owner-read",
+                "bucket-owner-full-control"
+              ]
+            },
+            "ContentType": {
+              "type": "string"
+            },
+            "CacheControl": {
+              "type": "string"
+            },
+            "bucket": {
+              "type": "string"
+            }
           }
         },
         {
           "required": ["id", "remote_path"],
           "properties": {
-            "id": { "type": "string" },
-            "remote_path": { "type": ["string", "array"] },
-            "method": { "type": "string", "enum": ["delete"] },
-            "bucket": { "type": "string" }
+            "id": {
+              "type": "string"
+            },
+            "remote_path": {
+              "type": ["string", "array"]
+            },
+            "method": {
+              "type": "string",
+              "enum": ["delete"]
+            },
+            "bucket": {
+              "type": "string"
+            }
           }
         }
       ]

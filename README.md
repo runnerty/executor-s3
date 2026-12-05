@@ -80,6 +80,49 @@ Add in [plan.json]:
 }
 ```
 
+The type of the object is the one of the extension of `remote_file` (`text/csv` for `.csv`), or of `local_file`, unless the process gives `ContentType`. `CacheControl` is sent too when it is given.
+
+- Upload a folder
+
+```json
+{
+  "id": "s3_default",
+  "method": "upload",
+  "local_path": "/var/www/site/dist",
+  "remote_path": "portal/",
+  "exclude": ["*.map"],
+  "CacheControl": "max-age=180",
+  "rules": [{ "match": "fonts/*.woff2", "CacheControl": "max-age=31536000" }],
+  "concurrency": 64
+}
+```
+
+With `local_path`, `upload` uploads the files of a folder and of its subfolders, and only the ones that are not in S3 as they are:
+
+- **The key** of a file is `remote_path` followed by its path from the folder: `portal/fonts/body.woff2`. Without `remote_path`, the files go to the root of the bucket.
+- **Only what changed is uploaded** (`compare`, `checksum` by default). Before a file, the executor asks S3 for its object (a `HEAD` for each file: the bucket is not listed, however big it is). An object with the same size and the same MD5 is not uploaded again: its ETag, when it was uploaded whole, or the `md5chksum` that this executor and `rclone` keep in its metadata when it was uploaded in parts. A retry, or the next upload of a folder that changes in part, sends only what changed. `"compare": "size"` takes a file of the same size as the same one (`rclone --size-only`). `"compare": "none"` uploads everything, as `aws s3 cp --recursive`.
+- **A file that is not uploaded keeps the headers that it has in S3**: a new `CacheControl` alone does not change the files that are already there. Upload them once with `"compare": "none"`.
+- **`include` and `exclude`**: a pattern or a list. Without `include`, every file; a file that matches `exclude` is left out, although it matches `include`. A pattern without `/` is of the name of the file, in any folder (`*.xml`, `google-news.xml`); with `/`, of its path from the folder (`fonts/*.woff2`, `assets/**`). `*` is any text of a name, `?` one character, `**` any number of folders, and `{css,js}` any of its options.
+- **The type of each file** is the one of its extension, as `aws s3 cp` and `rclone` send it: `text/html; charset=utf-8`, `application/xml`, `font/woff2`... An unknown extension gets the default of S3. `ContentType` in the process gives one type to every file.
+- **`rules`**: the headers of the files that match a pattern, `{ "match": pattern or list, "ContentType", "CacheControl" }`. The first rule that matches a file gives its headers; what it does not give is the one of the process. One upload can give the fonts a cache of a year and the pages one of three minutes.
+- **`concurrency`**: files at a time, 32 by default, up to 256 (`--transfers` and `--checkers` of `rclone`). `acl` is the one of every file.
+- **A file that fails does not stop the others.** At the end the process fails, with the number of files that failed and the first ten of them with their reason. With `retries`, the retry only sends what is still missing.
+- **The result**: `PROCESS_EXEC_FILES` (the files of the folder that `include` and `exclude` leave), `PROCESS_EXEC_UPLOADED`, `PROCESS_EXEC_SKIPPED` (already in S3 as they are) and `PROCESS_EXEC_BYTES` (of the files uploaded), also in the data of the process (`PROCESS_EXEC_DATA_OUTPUT`, with `bucket` and `prefix`). To require at least one file: `"expect": { "@GV(PROCESS_EXEC_FILES)": { "$gte": 1 } }`.
+- What it does not do: remove from S3 what is no longer in the folder (`rclone sync`), follow a link to a folder (a link to a file is uploaded), or create empty folders.
+
+From `rclone` and `aws s3 cp`:
+
+| `rclone copy DIR :s3:BUCKET/PREFIX` / `aws s3 cp DIR s3://BUCKET/PREFIX --recursive` | `executor-s3`                                          |
+| :----------------------------------------------------------------------------------- | :----------------------------------------------------- |
+| `--checksum --no-traverse`                                                           | what it does by default                                |
+| `--size-only`                                                                        | `"compare": "size"`                                    |
+| `aws s3 cp --recursive` (everything, always)                                         | `"compare": "none"`                                    |
+| `--transfers 128 --checkers 128`                                                     | `"concurrency": 128`                                   |
+| `--header "Cache-Control: max-age=180"`, `--cache-control max-age=180`               | `"CacheControl": "max-age=180"`                        |
+| `--include` and `--exclude`                                                          | `include` and `exclude`                                |
+| a second upload with `--include "fonts/*.woff2" --header ...`                        | `rules`, in the same upload                            |
+| `aws s3 cp --exclude '*' --include '*.xml' --exclude 'google-news.xml'`              | `"include": ["*.xml"], "exclude": ["google-news.xml"]` |
+
 - Download
 
 ```json
