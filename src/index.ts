@@ -4,6 +4,7 @@ import path = require('path');
 import { pipeline } from 'stream/promises';
 import {
   AbortMultipartUploadCommand,
+  DeleteObjectCommand,
   DeleteObjectsCommand,
   GetObjectCommand,
   HeadObjectCommand,
@@ -97,8 +98,44 @@ const NAMED_FAILURES = 10;
  */
 const MD5_METADATA = 'md5chksum';
 
-/** A failure that ends the process with its message as it is. */
-class S3ExecutorError extends Error {}
+/** A failure that ends the process with its message as it is (and with the values of what it did, if any). */
+class S3ExecutorError extends Error {
+  extra?: Record<string, unknown>;
+  constructor(message: string, extra?: Record<string, unknown>) {
+    super(message);
+    this.extra = extra;
+  }
+}
+
+/** Failures of an upload of a folder that are of all its files: it stops at the first one. */
+const FATAL_ERRORS = new Set([
+  'NoSuchBucket',
+  'InvalidBucketName',
+  'InvalidAccessKeyId',
+  'SignatureDoesNotMatch',
+  'AuthorizationHeaderMalformed'
+]);
+
+/** Failures in a row (nothing uploaded nor skipped between them) that stop an upload of a folder. */
+const FAILURES_IN_A_ROW = 10;
+
+/**
+ * What a failure of a request says. A HEAD has no body, and the SDK only knows its status ("UnknownError"): the
+ * status says it.
+ */
+function failureText(err: unknown): string {
+  const failure = err as { name?: string; message?: string; $metadata?: { httpStatusCode?: number } };
+  const status = failure?.$metadata?.httpStatusCode;
+  const message = failure?.message;
+  if (message && message !== 'UnknownError' && !/^\d+$/.test(message)) return message;
+  if (status === 403) {
+    return (
+      'HEAD answered 403 Forbidden: the credentials are not valid, or cannot read the object (s3:GetObject). ' +
+      'With "compare": "none" no HEAD is sent'
+    );
+  }
+  return `answered ${status ?? ''} ${failure?.name ?? ''}`.replace(/\s+/g, ' ').trim();
+}
 
 /**
  * A pattern of names, as 3.x took it (with `glob-to-regexp`): `*` is any text of a name, and everything else is
@@ -118,8 +155,13 @@ const patternToRegExp = (pattern: string): RegExp =>
  */
 function fileMatcher(pattern: string): (relative: string) => boolean {
   const ofPath = pattern.includes('/');
+  const regExp = new RegExp(`^${globSource(pattern.replace(/^\//, ''))}$`);
+  return relative => regExp.test(ofPath ? relative : path.posix.basename(relative));
+}
+
+/** The regular expression of a pattern of files (see fileMatcher). The options of {a,b} are patterns too. */
+function globSource(text: string): string {
   let source = '';
-  const text = pattern.replace(/^\//, '');
   for (let i = 0; i < text.length; i++) {
     const char = text[i];
     if (text.startsWith('**/', i)) {
@@ -137,14 +179,13 @@ function fileMatcher(pattern: string): (relative: string) => boolean {
         text
           .slice(i + 1, end)
           .split(',')
-          .map(escapeRegExp)
+          .map(globSource)
           .join('|') +
         ')';
       i = end;
     } else source += escapeRegExp(char);
   }
-  const regExp = new RegExp(`^${source}$`);
-  return relative => regExp.test(ofPath ? relative : path.posix.basename(relative));
+  return source;
 }
 
 /** A list of patterns: whether a file matches any of them. */
@@ -157,6 +198,35 @@ function filesMatcher(patterns: string | string[] | undefined): ((relative: stri
 
 /** The type of a file by its extension, as `aws s3 cp` and rclone send it (undefined: S3 gives its default). */
 const contentTypeOf = (file: string): string | undefined => mime.contentType(path.extname(file)) || undefined;
+
+/**
+ * The files that failed, by their reason (the keys that are not valid fail every file with the same one): the
+ * first ten files are named, and the rest are counted.
+ */
+function failuresText(failures: { key: string; reason: string }[]): string {
+  const byReason = new Map<string, string[]>();
+  for (const { key, reason } of failures) byReason.set(reason, [...(byReason.get(reason) || []), key]);
+  let named = 0;
+  const said: string[] = [];
+  for (const [reason, keys] of byReason) {
+    const shown = keys.slice(0, Math.max(1, NAMED_FAILURES - named));
+    named += shown.length;
+    const more = keys.length > shown.length ? ` and ${keys.length - shown.length} more` : '';
+    said.push(`${shown.join(', ')}${more} (${reason})`);
+  }
+  return said.join('; ');
+}
+
+/** The counts of an upload of a folder, as values of the process (PROCESS_EXEC_FILES...). */
+const countsOf = (result: FolderResult): Record<string, number> => ({
+  files: result.files,
+  uploaded: result.uploaded,
+  skipped: result.skipped,
+  bytes: result.bytes
+});
+
+/** What says that a file has not changed: its size, its time of change and its inode. */
+const versionOf = (stat: fs.Stats): string => `${stat.size}:${stat.mtimeMs}:${stat.ino}`;
 
 /** The MD5 of a file, as hex (the ETag of S3) and as base64 (the metadata of rclone). */
 async function md5Of(file: string, signal: AbortSignal): Promise<{ hex: string; base64: string }> {
@@ -235,13 +305,13 @@ class s3Executor extends Executor<S3Params> {
     let sockets: number | undefined;
     switch (params.method) {
       case 'upload':
-        if (params.local_path !== undefined && params.local_path !== '') {
+        if (params.local_path !== undefined) {
           const concurrency = this.concurrencyOf(params, attempt);
           if (concurrency === undefined) return;
           action = this.uploadFolder.bind(this);
           errorPrefix = 'S3 upload folder Error';
-          // (an upload of a file in parts sends 4 parts at a time)
-          sockets = concurrency * 4;
+          // (one part of a file at a time: see uploadFolder)
+          sockets = concurrency;
         } else {
           action = this.upload.bind(this);
           errorPrefix = 'S3 upload file Error';
@@ -276,7 +346,11 @@ class s3Executor extends Executor<S3Params> {
       // (killed meanwhile: what the action did is not its result)
       if (attempt.ended) return;
     } catch (err) {
-      this.endWithError(err instanceof S3ExecutorError ? err.message : `${errorPrefix}: ${err}`, attempt);
+      this.endWithError(
+        err instanceof S3ExecutorError ? err.message : `${errorPrefix}: ${err}`,
+        attempt,
+        err instanceof S3ExecutorError ? err.extra : undefined
+      );
       return;
     } finally {
       client.destroy();
@@ -285,13 +359,11 @@ class s3Executor extends Executor<S3Params> {
     if (attempt.ended) return;
     attempt.ended = true;
     // An upload of a folder gives its counts as values too: PROCESS_EXEC_FILES, PROCESS_EXEC_UPLOADED...
-    const extra = params.method === 'upload' && params.local_path ? (data as FolderResult) : undefined;
+    const extra = params.method === 'upload' && params.local_path !== undefined ? (data as FolderResult) : undefined;
     this.end({
       end: 'end',
       data_output: data as Record<string, unknown> | undefined,
-      ...(extra && {
-        extra_output: { files: extra.files, uploaded: extra.uploaded, skipped: extra.skipped, bytes: extra.bytes }
-      })
+      ...(extra && { extra_output: countsOf(extra) })
     });
   }
 
@@ -347,20 +419,30 @@ class s3Executor extends Executor<S3Params> {
    * Uploads the files of a folder, `concurrency` at a time, with the keys of their paths after the prefix of
    * `remote_path`. A file that is already in S3 as it is (`compare`) is not uploaded again: a retry, or the next
    * upload of a folder that changes in part, only sends what changed. The failures of some files do not stop the
-   * others: the process fails at the end, with them.
+   * others: the process fails at the end, with them. A failure that is of every file (the bucket does not exist,
+   * the credentials are not valid), or ten in a row, stops it.
+   *
+   * Memory: one part of a file at a time (5 MB), for each file at a time.
    */
   async uploadFolder(client: S3Client, params: S3Params, attempt: Attempt): Promise<FolderResult> {
     const signal = attempt.abort.signal;
-    const folder = params.local_path as string;
+    const folder = params.local_path;
+    if (typeof folder !== 'string' || folder === '') {
+      throw new S3ExecutorError('S3 upload folder Error: local_path is empty.');
+    }
     const stat = await fs.promises.stat(folder).catch(() => undefined);
     if (!stat?.isDirectory()) throw new S3ExecutorError(`S3 upload folder Error: ${folder} is not a folder.`);
     const compare = params.compare || 'checksum';
     if (!['checksum', 'size', 'none'].includes(compare)) {
       throw new S3ExecutorError(`S3 upload folder Error: compare must be checksum, size or none: ${compare}`);
     }
+    if (params.remote_path !== undefined && typeof params.remote_path !== 'string') {
+      throw new S3ExecutorError('S3 upload folder Error: remote_path is the prefix of the keys: a text.');
+    }
     const concurrency = this.concurrencyOf(params, attempt) as number;
-    const remotePath = typeof params.remote_path === 'string' ? params.remote_path : '';
-    const prefix = remotePath.replace(/^\/+/, '').replace(/\/*$/, remotePath.replace(/^\/+/, '') ? '/' : '');
+    // (`/in/`, `in`, `./in//` are the prefix `in/`)
+    const segments = (params.remote_path || '').split('/').filter(segment => segment !== '' && segment !== '.');
+    const prefix = segments.length ? `${segments.join('/')}/` : '';
     const included = filesMatcher(params.include);
     const excluded = filesMatcher(params.exclude);
     const rules = (Array.isArray(params.rules) ? params.rules : [])
@@ -379,33 +461,42 @@ class s3Executor extends Executor<S3Params> {
       skipped: 0,
       bytes: 0
     };
-    const failures: string[] = [];
+    const failures: { key: string; reason: string }[] = [];
+    let inARow = 0;
+    let stopped: string | undefined;
 
-    const send = async ({ file, relative, size }: (typeof files)[number]): Promise<void> => {
+    const send = async ({ file, relative }: (typeof files)[number]): Promise<void> => {
       const key = prefix + relative;
-      const md5 = compare === 'checksum' ? await md5Of(file, signal) : undefined;
+      const before = await fs.promises.stat(file);
+      // The object first: a file is read (for its MD5) only when it is compared by it, or uploaded.
+      let head;
       if (compare !== 'none') {
-        let head;
         try {
           head = await client.send(new HeadObjectCommand({ Bucket: params.bucket, Key: key }), { abortSignal: signal });
         } catch (err) {
           if ((err as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode !== 404) throw err;
         }
-        const same =
-          head &&
-          head.ContentLength === size &&
-          (compare === 'size' ||
-            head.Metadata?.[MD5_METADATA] === md5?.base64 ||
-            head.ETag?.replace(/"/g, '') === md5?.hex);
-        if (same) {
-          result.skipped++;
-          return;
-        }
+      }
+      const sameSize = head?.ContentLength === before.size;
+      const md5 = compare === 'checksum' ? await md5Of(file, signal) : undefined;
+      if (
+        head &&
+        sameSize &&
+        (compare === 'size' ||
+          head.Metadata?.[MD5_METADATA] === md5?.base64 ||
+          head.ETag?.replace(/"/g, '') === md5?.hex)
+      ) {
+        result.skipped++;
+        return;
       }
       const rule = rules.find(({ matches }) => matches?.(relative))?.rule;
+      // (lib-storage sets the `onabort` of the signal for each Upload, and only the last one is called: a kill
+      // still cuts every upload, as every request of the client goes with the signal, see exec)
       await new Upload({
         client,
         abortController: attempt.abort,
+        // One part at a time: with 4, 32 files of 60 MB at a time held 1.1 GB.
+        queueSize: 1,
         params: {
           Bucket: params.bucket,
           Key: key,
@@ -416,32 +507,57 @@ class s3Executor extends Executor<S3Params> {
           Metadata: md5 ? { [MD5_METADATA]: md5.base64 } : undefined
         }
       }).done();
+      // A file that changed while it was read is not what S3 has, nor what its MD5 says: it is not left there.
+      const after = await fs.promises.stat(file).catch(() => undefined);
+      if (!after || versionOf(after) !== versionOf(before)) {
+        if (md5) {
+          await client
+            .send(new DeleteObjectCommand({ Bucket: params.bucket, Key: key }), { abortSignal: signal })
+            .catch(() => undefined);
+        }
+        throw new Error('it changed while it was uploaded: upload it again');
+      }
       result.uploaded++;
-      result.bytes += size;
+      result.bytes += before.size;
     };
 
     // `concurrency` files at a time, in the order of their paths.
     let next = 0;
     const worker = async (): Promise<void> => {
-      while (next < files.length && !signal.aborted) {
+      while (next < files.length && !signal.aborted && !stopped) {
         const item = files[next++];
         try {
           await send(item);
+          inARow = 0;
         } catch (err) {
           if (signal.aborted) return;
-          failures.push(`${prefix + item.relative} (${(err as Error).message || err})`);
+          const reason = failureText(err);
+          failures.push({ key: prefix + item.relative, reason });
+          const failure = `${prefix + item.relative} (${reason})`;
+          inARow++;
+          if (FATAL_ERRORS.has((err as Error).name)) stopped = failure;
+          else if (inARow >= FAILURES_IN_A_ROW)
+            stopped = `${FAILURES_IN_A_ROW} files failed in a row, the last ${failure}`;
         }
       }
     };
     await Promise.all(Array.from({ length: Math.min(concurrency, files.length) }, worker));
     signal.throwIfAborted();
 
+    const done = `${result.uploaded} uploaded, ${result.skipped} already in S3`;
+    if (stopped) {
+      const notTried = files.length - next;
+      throw new S3ExecutorError(
+        `S3 upload folder Error: stopped: ${stopped} (${done}, ${failures.length} failed` +
+          `${notTried ? `, ${notTried} not tried` : ''} of ${files.length} files)`,
+        countsOf(result)
+      );
+    }
     if (failures.length) {
-      const named = failures.slice(0, NAMED_FAILURES).join(', ');
-      const more = failures.length > NAMED_FAILURES ? ` and ${failures.length - NAMED_FAILURES} more` : '';
       throw new S3ExecutorError(
         `S3 upload folder Error: ${failures.length} of ${files.length} files could not be uploaded ` +
-          `(${result.uploaded} uploaded, ${result.skipped} already in S3): ${named}${more}`
+          `(${done}): ${failuresText(failures)}`,
+        countsOf(result)
       );
     }
     return result;
@@ -512,11 +628,11 @@ class s3Executor extends Executor<S3Params> {
     return keys;
   }
 
-  endWithError(message: string, attempt: Attempt): void {
+  endWithError(message: string, attempt: Attempt, extra?: Record<string, unknown>): void {
     // (a killed execution was ended by kill)
     if (attempt.ended) return;
     attempt.ended = true;
-    this.end({ end: 'error', messageLog: message, err_output: message });
+    this.end({ end: 'error', messageLog: message, err_output: message, ...(extra && { extra_output: extra }) });
   }
 }
 

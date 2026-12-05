@@ -450,6 +450,89 @@ describe('upload of a folder', () => {
     assert.deepEqual(remaining(), []);
   });
 
+  test('patterns inside {a,b}, an empty local_path, and a prefix written in other ways', async () => {
+    const local_path = folder({ 'main.css': 'x', 'lib/app.js': 'x', 'notes.txt': 'x' });
+    assert.equal(
+      await run({ method: 'upload', local_path, remote_path: './in//site/', include: '{*.css,*.js}' }).settled,
+      'resolved'
+    );
+    assert.deepEqual(remaining(), ['in/site/lib/app.js', 'in/site/main.css']);
+
+    const empty = run({ method: 'upload', local_path: '' });
+    assert.equal(await empty.settled, 'rejected');
+    assert.equal(empty.process.err_output, 'S3 upload folder Error: local_path is empty.');
+    const list = run({ method: 'upload', local_path, remote_path: ['a', 'b'] });
+    assert.equal(await list.settled, 'rejected');
+    assert.equal(list.process.err_output, 'S3 upload folder Error: remote_path is the prefix of the keys: a text.');
+  });
+
+  test('one part of a big file at a time', async () => {
+    const local_path = folder({ 'big.bin': Buffer.alloc(16 * 1024 * 1024, 'a') });
+    const { settled } = run({ method: 'upload', local_path, compare: 'none' });
+    assert.equal(await settled, 'resolved');
+    assert.equal(s3.requests.filter(r => r.query.has('partNumber')).length, 4);
+    assert.equal(s3.maxInFlight, 1);
+  });
+
+  test('a file that changes while it is uploaded fails, and is not left in S3 with an MD5 that is not its one', async () => {
+    const local_path = folder({ 'page.html': 'version one' });
+    // (the HEAD at once, the PutObject later: the file changes meanwhile, with the same size)
+    s3.delays = [0, 300];
+    const { settled, process } = run({ method: 'upload', local_path });
+    await sleep(120);
+    fs.writeFileSync(path.join(local_path, 'page.html'), 'version two');
+    assert.equal(await settled, 'rejected');
+    assert.equal(
+      process.err_output,
+      'S3 upload folder Error: 1 of 1 files could not be uploaded (0 uploaded, 0 already in S3): ' +
+        'page.html (it changed while it was uploaded: upload it again)'
+    );
+    assert.deepEqual(remaining(), []);
+    assert.deepEqual(process.extra_output, {
+      PROCESS_EXEC_FILES: 1,
+      PROCESS_EXEC_UPLOADED: 0,
+      PROCESS_EXEC_SKIPPED: 0,
+      PROCESS_EXEC_BYTES: 0
+    });
+  });
+
+  test('a bucket that does not exist stops the upload at the first file', async () => {
+    const local_path = folder(Object.fromEntries(Array.from({ length: 5 }, (_, i) => [`f${i}.txt`, `${i}`])));
+    const { settled, process } = run({ method: 'upload', local_path, bucket: 'no-bucket', concurrency: 1 });
+    assert.equal(await settled, 'rejected');
+    assert.equal(
+      process.err_output,
+      'S3 upload folder Error: stopped: f0.txt (The specified bucket does not exist) ' +
+        '(0 uploaded, 0 already in S3, 1 failed, 4 not tried of 5 files)'
+    );
+    assert.equal(s3.requests.filter(r => r.method === 'PUT').length, 1);
+  });
+
+  test('ten failures in a row stop the upload; a HEAD that is refused says why', async () => {
+    const local_path = folder(Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`f${i}.txt`, `${i}`])));
+    s3.failNext = 100;
+    const { settled, process } = run({ method: 'upload', local_path, concurrency: 1 });
+    assert.equal(await settled, 'rejected');
+    assert.equal(
+      process.err_output,
+      // (in the order of their paths: f0, f1, f10, f11, f2... the tenth is f7)
+      'S3 upload folder Error: stopped: 10 files failed in a row, the last f7.txt (HEAD answered 403 Forbidden: ' +
+        'the credentials are not valid, or cannot read the object (s3:GetObject). With "compare": "none" no HEAD ' +
+        'is sent) (0 uploaded, 0 already in S3, 10 failed, 2 not tried of 12 files)'
+    );
+  });
+
+  test('the files that fail for the same reason are said with it once', async () => {
+    const local_path = folder(Object.fromEntries(Array.from({ length: 3 }, (_, i) => [`f${i}.txt`, `${i}`])));
+    s3.failNext = 3;
+    const { settled, process } = run({ method: 'upload', local_path });
+    assert.equal(await settled, 'rejected');
+    assert.match(
+      process.err_output,
+      /^S3 upload folder Error: 3 of 3 files could not be uploaded \(0 uploaded, 0 already in S3\): f\d.txt, f\d.txt, f\d.txt \(HEAD answered 403 Forbidden: [^()]*\(s3:GetObject\)\. With "compare": "none" no HEAD is sent\)$/
+    );
+  });
+
   test('a killed upload of a folder sends no more files', async () => {
     const local_path = folder(Object.fromEntries(Array.from({ length: 6 }, (_, i) => [`f${i}.txt`, `${i}`])));
     s3.delays = Array(6).fill(300);

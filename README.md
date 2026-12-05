@@ -99,18 +99,19 @@ The type of the object is the one of the extension of `remote_file` (`text/csv` 
 
 With `local_path`, `upload` uploads the files of a folder and of its subfolders, and only the ones that are not in S3 as they are:
 
-- **The key** of a file is `remote_path` followed by its path from the folder: `portal/fonts/body.woff2`. Without `remote_path`, the files go to the root of the bucket.
+- **The key** of a file is `remote_path` followed by its path from the folder: `portal/fonts/body.woff2`. Without `remote_path`, the files go to the root of the bucket. `/portal`, `portal` and `./portal/` are the same prefix.
 - **Only what changed is uploaded** (`compare`, `checksum` by default). Before a file, the executor asks S3 for its object (a `HEAD` for each file: the bucket is not listed, however big it is). An object with the same size and the same MD5 is not uploaded again: its ETag, when it was uploaded whole, or the `md5chksum` that this executor and `rclone` keep in its metadata when it was uploaded in parts. A retry, or the next upload of a folder that changes in part, sends only what changed. `"compare": "size"` takes a file of the same size as the same one (`rclone --size-only`). `"compare": "none"` uploads everything, as `aws s3 cp --recursive`.
-- **A file that is not uploaded keeps the headers that it has in S3**: a new `CacheControl` alone does not change the files that are already there. Upload them once with `"compare": "none"`.
-- **`include` and `exclude`**: a pattern or a list. Without `include`, every file; a file that matches `exclude` is left out, although it matches `include`. A pattern without `/` is of the name of the file, in any folder (`*.xml`, `google-news.xml`); with `/`, of its path from the folder (`fonts/*.woff2`, `assets/**`). `*` is any text of a name, `?` one character, `**` any number of folders, and `{css,js}` any of its options.
-- **The type of each file** is the one of its extension, as `aws s3 cp` and `rclone` send it: `text/html; charset=utf-8`, `application/xml`, `font/woff2`... An unknown extension gets the default of S3. `ContentType` in the process gives one type to every file.
+- **A file that is not uploaded keeps what it has in S3**: a new `CacheControl`, `ContentType`, `acl` or rule alone does not change the files that are already there. Upload them once with `"compare": "none"`.
+- **A file that changes while it is uploaded fails** (its size, its time of change or its inode are not the ones of when it was read): what S3 got may be neither the old file nor the new one. With `compare` by checksum, the object is removed, so that its MD5 does not say that it is the file.
+- **`include` and `exclude`**: a pattern or a list. Without `include`, every file; a file that matches `exclude` is left out, although it matches `include`. A pattern without `/` is of the name of the file, in any folder (`*.xml`, `google-news.xml`); with `/`, of its path from the folder (`fonts/*.woff2` is the `fonts` folder of `local_path`, not one inside another folder; `assets/**` is everything in `assets`). `*` is any text of a name (not a `/`), `?` one character, `**` any number of folders, and `{*.css,*.js}` any of its options.
+- **The type of each file** is the one of its extension, from the table of [`mime-types`](https://www.npmjs.com/package/mime-types): `text/html; charset=utf-8`, `application/xml`, `font/woff2`... An unknown extension gets the default of S3. `aws s3 cp` and `rclone` also send the type of the extension, from tables of their own that do not always say the same (`text/xml` for `.xml`, `text/html` without `charset`). `ContentType` in the process, or in the config of the executor, gives one type to every file.
 - **`rules`**: the headers of the files that match a pattern, `{ "match": pattern or list, "ContentType", "CacheControl" }`. The first rule that matches a file gives its headers; what it does not give is the one of the process. One upload can give the fonts a cache of a year and the pages one of three minutes.
-- **`concurrency`**: files at a time, 32 by default, up to 256 (`--transfers` and `--checkers` of `rclone`). `acl` is the one of every file.
-- **A file that fails does not stop the others.** At the end the process fails, with the number of files that failed and the first ten of them with their reason. With `retries`, the retry only sends what is still missing.
+- **`concurrency`**: files at a time, 32 by default, up to 256 (`--transfers` and `--checkers` of `rclone`). A big file is uploaded in parts of 5 MB, one at a time: the memory of the parts is about 5 MB for each file at a time (160 MB with 32 big files, 640 MB with 128). `acl` is the one of every file.
+- **A file that fails does not stop the others.** At the end the process fails, with the number of files that failed and the first ten of them with their reason, and with its values (`PROCESS_EXEC_UPLOADED`...) for `on_fail`. With `retries`, the retry only sends what is still missing. A failure that is of every file stops at once: the bucket does not exist, the keys are not valid. Ten failures in a row (none uploaded nor skipped between them) stop it too, with the files that were not tried.
 - **The result**: `PROCESS_EXEC_FILES` (the files of the folder that `include` and `exclude` leave), `PROCESS_EXEC_UPLOADED`, `PROCESS_EXEC_SKIPPED` (already in S3 as they are) and `PROCESS_EXEC_BYTES` (of the files uploaded), also in the data of the process (`PROCESS_EXEC_DATA_OUTPUT`, with `bucket` and `prefix`). To require at least one file: `"expect": { "@GV(PROCESS_EXEC_FILES)": { "$gte": 1 } }`.
-- What it does not do: remove from S3 what is no longer in the folder (`rclone sync`), follow a link to a folder (a link to a file is uploaded), or create empty folders.
+- What it does not do: remove from S3 what is no longer in the folder (`rclone sync`), follow a link to a folder (a link to a file is uploaded; a link that leads nowhere, and a file that is not a regular one, are left out), or create empty folders.
 
-From `rclone` and `aws s3 cp`:
+From `rclone` and `aws s3 cp`, what is similar:
 
 | `rclone copy DIR :s3:BUCKET/PREFIX` / `aws s3 cp DIR s3://BUCKET/PREFIX --recursive` | `executor-s3`                                          |
 | :----------------------------------------------------------------------------------- | :----------------------------------------------------- |
@@ -122,6 +123,11 @@ From `rclone` and `aws s3 cp`:
 | `--include` and `--exclude`                                                          | `include` and `exclude`                                |
 | a second upload with `--include "fonts/*.woff2" --header ...`                        | `rules`, in the same upload                            |
 | `aws s3 cp --exclude '*' --include '*.xml' --exclude 'google-news.xml'`              | `"include": ["*.xml"], "exclude": ["google-news.xml"]` |
+
+The patterns are not read the same way:
+
+- In `rclone`, a pattern with `/` is of the end of the path (`fonts/*.woff2` is also `x/fonts/a.woff2`) unless it starts with `/`, and `dir/` is a folder. Here a pattern with `/` is of the path from `local_path`: write `**/fonts/*.woff2` for any `fonts` folder, and `node_modules/**` for a folder.
+- In `aws s3 cp`, `*` is also a `/` (`--exclude 'fonts/*'` is all of `fonts`), a pattern is of the whole path (`google-news.xml` only at the root), and the last filter that matches decides. Here `*` is not a `/`, a pattern without `/` is of the name in any folder, and `exclude` always wins.
 
 - Download
 

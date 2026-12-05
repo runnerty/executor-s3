@@ -165,6 +165,13 @@ export class FakeS3 {
         `<CompleteMultipartUploadResult><Location>http://s3/${bucketName}/${xmlEscape(key)}</Location><Bucket>${bucketName}</Bucket><Key>${xmlEscape(key)}</Key><ETag>"etag-of-multipart"</ETag></CompleteMultipartUploadResult>`
       );
     }
+    if (req.method === 'DELETE' && key && !query.has('uploadId')) {
+      bucket.delete(key);
+      this.info.delete(`${bucketName}/${key}`);
+      res.writeHead(204);
+      res.end();
+      return;
+    }
     if (req.method === 'DELETE' && query.has('uploadId')) {
       this.uploads.delete(query.get('uploadId') as string);
       res.writeHead(204);
