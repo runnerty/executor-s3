@@ -16,6 +16,8 @@ import type { DeletedObject, ObjectCannedACL, S3ClientConfig, _Error as S3Delete
 import { Upload } from '@aws-sdk/lib-storage';
 import { Executor } from '@runnerty/module-core';
 import type { EndOptions } from '@runnerty/module-core';
+import { commitFile, discardFile, replacedFile, writtenPath } from './replace-file';
+import type { ReplacedFile } from './replace-file';
 
 /** The params of a process and the config of the executor (see schema.json), interpreted. */
 interface S3Params {
@@ -570,12 +572,28 @@ class s3Executor extends Executor<S3Params> {
     const object = await client.send(new GetObjectCommand({ Bucket: params.bucket, Key: params.remote_file }), {
       abortSignal
     });
+    // It is written to a temporary file next to the local file, which takes its place when it is complete: a
+    // download cut in the middle, one that cannot be written, or a kill, leave the file that was there as it was (a
+    // part of it would be taken as the whole). Each execution has its own: a retry does not write in it.
+    const body = object.Body as NodeJS.ReadableStream & { destroy?: () => void };
+    let output: ReplacedFile;
     try {
-      await pipeline(object.Body as NodeJS.ReadableStream, fs.createWriteStream(file), { signal: abortSignal });
+      output = await replacedFile(file);
     } catch (err) {
-      // A download cut in the middle (or killed) leaves no file: a part of it would be taken as the whole.
-      // (unless a retry has started by now: the file is the one that it is writing)
-      if (this.attempt === attempt) fs.rmSync(file, { force: true });
+      // (the body is not read: its connection is released)
+      body.destroy?.();
+      throw err;
+    }
+    try {
+      await pipeline(body, fs.createWriteStream(writtenPath(output)), { signal: abortSignal });
+      // (killed while it was written: the file is not replaced)
+      abortSignal.throwIfAborted();
+      await commitFile(output, abortSignal);
+    } catch (err) {
+      await discardFile(output);
+      // (written in place, the file that was there is lost already: what was written of the object is not left
+      // either, unless a retry is writing it by now)
+      if (output.inPlace && this.attempt === attempt) fs.rmSync(file, { force: true });
       throw err;
     }
   }

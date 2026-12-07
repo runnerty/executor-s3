@@ -845,6 +845,65 @@ describe('downloads that are cut', () => {
   });
 });
 
+// The object is written to a temporary file next to the local file, which takes its place when it is complete.
+describe('download: the local file that was there', () => {
+  const lastGood = (name: string): { file: string; dir: string } => {
+    const dir = fs.mkdtempSync(path.join(tmpDir, 'last-good-'));
+    const file = path.join(dir, name);
+    fs.writeFileSync(file, 'the last good download');
+    return { file, dir };
+  };
+
+  test('a download that is cut leaves it as it was, and no temporary file', async () => {
+    s3.bucket('my-bucket').set('cut.bin', Buffer.alloc(4000, 'a'));
+    s3.slowObjects = ['cut'];
+    const { file, dir } = lastGood('cut.bin');
+    const { state, settled } = run({ method: 'download', remote_file: 'cut.bin', local_file: file });
+    assert.equal(await settled, 'rejected');
+    assert.deepEqual(state, { ended: 0, errored: 1, retried: 0 });
+    assert.equal(fs.readFileSync(file, 'utf8'), 'the last good download');
+    assert.deepEqual(fs.readdirSync(dir), ['cut.bin']);
+  });
+
+  test('a killed download leaves it as it was until its retry replaces it', async () => {
+    s3.bucket('my-bucket').set('big.bin', Buffer.alloc(4000, 'a'));
+    s3.slowObjects = [250, 400];
+    const { file, dir } = lastGood('big.bin');
+    const { executor, state, settled } = run(
+      { method: 'download', remote_file: 'big.bin', local_file: file },
+      { retries: 1, retry_delay: '150ms' }
+    );
+    await sleep(80);
+    await executor.killMain('timeout', { end: 'error' });
+    await sleep(40);
+    assert.equal(fs.readFileSync(file, 'utf8'), 'the last good download');
+    assert.deepEqual(fs.readdirSync(dir), ['big.bin']);
+    assert.equal(await settled, 'resolved');
+    assert.deepEqual(state, { ended: 1, errored: 1, retried: 1 });
+    assert.equal(fs.readFileSync(file).length, 4000);
+    assert.deepEqual(fs.readdirSync(dir), ['big.bin']);
+  });
+
+  test('an object that does not exist leaves it as it was', async () => {
+    const { file, dir } = lastGood('nope.txt');
+    const { settled } = run({ method: 'download', remote_file: 'nope.txt', local_file: file });
+    assert.equal(await settled, 'rejected');
+    assert.equal(fs.readFileSync(file, 'utf8'), 'the last good download');
+    assert.deepEqual(fs.readdirSync(dir), ['nope.txt']);
+  });
+
+  test('a new download replaces it, with its permissions', async () => {
+    put('test.txt');
+    const { file, dir } = lastGood('down.txt');
+    fs.chmodSync(file, 0o640);
+    const { settled } = run({ method: 'download', remote_file: 'test.txt', local_file: file });
+    assert.equal(await settled, 'resolved');
+    assert.equal(fs.readFileSync(file, 'utf8'), 'content of test.txt');
+    assert.equal(fs.statSync(file).mode & 0o777, 0o640);
+    assert.deepEqual(fs.readdirSync(dir), ['down.txt']);
+  });
+});
+
 describe('schema', () => {
   const schema = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'schema.json'), 'utf8'));
 
