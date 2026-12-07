@@ -140,7 +140,7 @@ The patterns are not read the same way:
 }
 ```
 
-The object is written to a temporary file next to `local_file` (`<local_file>.<random>.tmp`), which takes its place when the download is complete, with the permissions of the file it replaces. A download that fails or is cut in the middle, a file that cannot be written, or a kill, remove the temporary file and leave the file that was there (the last good download) as it was. When the temporary file cannot be created (a folder that cannot be written, with a file that can), the object is written in place, and removed if the download does not end well.
+The object is written to a temporary file next to `local_file` (`<local_file>.<random>.tmp`), which takes its place when the download is complete, with the permissions, owner and group of the file it replaces (a file of another user, whom Runnerty cannot give a file to, is written over instead when the download is complete, which keeps them). A download that fails or is cut in the middle, a file that cannot be written, or a kill, remove the temporary file and leave the file that was there (the last good download) as it was. The object is written in place when the path is not a regular file (a pipe, a device, `/dev/stdout`, a link that points to nothing) or the temporary file cannot be created (a folder that cannot be written, with a file that can): then a download that does not end well removes only a file that it created, and leaves one that was there.
 
 - Delete
 

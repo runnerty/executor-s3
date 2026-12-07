@@ -1,6 +1,8 @@
 import { test, describe, before, after, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import { fork } from 'node:child_process';
 import crypto from 'node:crypto';
+import { once } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -846,6 +848,39 @@ describe('downloads that are cut', () => {
 });
 
 // The object is written to a temporary file next to the local file, which takes its place when it is complete.
+// An isolated executor (Runnerty's executorIsolation) is in a process that exits as soon as the engine has its
+// result: the temporary file was removed after the kill had ended the process, and it was left next to the file.
+describe('kill of an executor whose process exits when it ends (isolated)', () => {
+  const until = async (done: () => boolean): Promise<void> => {
+    for (let i = 0; i < 200 && !done(); i++) await sleep(10);
+    assert.ok(done(), 'it did not happen in 2 s');
+  };
+
+  test('a killed download leaves the local file as it was, and no temporary file', async () => {
+    s3.bucket('my-bucket').set('big.bin', Buffer.alloc(64 * 1024, 'a'));
+    for (let round = 0; round < 3; round++) {
+      // (half of the object, and the rest a while later)
+      s3.slowObjects = [1500];
+      const dir = fs.mkdtempSync(path.join(tmpDir, 'isolated-'));
+      const file = path.join(dir, 'big.bin');
+      fs.writeFileSync(file, 'the last good download');
+      const exec = { id: 's3_default', method: 'download', remote_file: 'big.bin', local_file: file };
+      const child = fork(path.join(__dirname, 'exit-on-end.js'), [JSON.stringify({ exec, config: config() })], {
+        stdio: ['ignore', 'ignore', 'inherit', 'ipc']
+      });
+      const exited = once(child, 'exit');
+      // (it is writing the temporary file)
+      await until(() =>
+        fs.readdirSync(dir).some(name => name.endsWith('.tmp') && fs.statSync(path.join(dir, name)).size)
+      );
+      child.send('kill');
+      assert.deepEqual(await exited, [0, null]);
+      assert.deepEqual(fs.readdirSync(dir), ['big.bin']);
+      assert.equal(fs.readFileSync(file, 'utf8'), 'the last good download');
+    }
+  });
+});
+
 describe('download: the local file that was there', () => {
   const lastGood = (name: string): { file: string; dir: string } => {
     const dir = fs.mkdtempSync(path.join(tmpDir, 'last-good-'));

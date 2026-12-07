@@ -16,7 +16,7 @@ import type { DeletedObject, ObjectCannedACL, S3ClientConfig, _Error as S3Delete
 import { Upload } from '@aws-sdk/lib-storage';
 import { Executor } from '@runnerty/module-core';
 import type { EndOptions } from '@runnerty/module-core';
-import { commitFile, discardFile, replacedFile, writtenPath } from './replace-file';
+import { commitFile, discardFile, replacedFile, writtenFlags, writtenPath } from './replace-file';
 import type { ReplacedFile } from './replace-file';
 
 /** The params of a process and the config of the executor (see schema.json), interpreted. */
@@ -263,6 +263,10 @@ async function filesOf(folder: string): Promise<{ file: string; relative: string
 interface Attempt {
   ended: boolean;
   abort: AbortController;
+  /** The local file of a download, while it is not complete (see replacedFile). */
+  file?: ReplacedFile;
+  /** The local file of a download, while it is made: a kill waits for it, to remove it. */
+  opening?: Promise<ReplacedFile>;
 }
 
 class s3Executor extends Executor<S3Params> {
@@ -386,10 +390,20 @@ class s3Executor extends Executor<S3Params> {
   /** Killed (its timeout, or its chain stopped): the transfer, or the request, is cut. */
   override kill(params: S3Params, reason?: unknown, options?: EndOptions): void | Promise<void> {
     const attempt = this.attempt;
-    if (attempt) {
-      attempt.ended = true;
-      attempt.abort.abort();
+    if (!attempt) return super.kill(params, reason, options);
+    attempt.ended = true;
+    attempt.abort.abort();
+    // What a download wrote of its local file is removed before the process ends. (An isolated executor ends its
+    // process as soon as it ends: what is left to do after that is not done.)
+    const discard = (): void => {
+      if (attempt.file) discardFile(attempt.file);
+      attempt.file = undefined;
+    };
+    // (its file is being made: once it is)
+    if (attempt.opening) {
+      return attempt.opening.then(discard, discard).then(() => super.kill(params, reason, options));
     }
+    discard();
     return super.kill(params, reason, options);
   }
 
@@ -578,22 +592,34 @@ class s3Executor extends Executor<S3Params> {
     const body = object.Body as NodeJS.ReadableStream & { destroy?: () => void };
     let output: ReplacedFile;
     try {
-      output = await replacedFile(file);
+      attempt.opening = replacedFile(file).then(one => (attempt.file = one));
+      output = await attempt.opening;
+      attempt.opening = undefined;
     } catch (err) {
+      attempt.opening = undefined;
       // (the body is not read: its connection is released)
       body.destroy?.();
       throw err;
     }
     try {
-      await pipeline(body, fs.createWriteStream(writtenPath(output)), { signal: abortSignal });
+      // (killed while it was opened: the kill has removed it)
+      abortSignal.throwIfAborted();
+      // (a kill that removes the temporary file before it is opened: it is not created again)
+      await pipeline(body, fs.createWriteStream(writtenPath(output), { flags: writtenFlags(output) }), {
+        signal: abortSignal
+      });
       // (killed while it was written: the file is not replaced)
       abortSignal.throwIfAborted();
       await commitFile(output, abortSignal);
+      // (complete: a kill that comes later does not remove it)
+      attempt.file = undefined;
     } catch (err) {
-      await discardFile(output);
-      // (written in place, the file that was there is lost already: what was written of the object is not left
-      // either, unless a retry is writing it by now)
-      if (output.inPlace && this.attempt === attempt) fs.rmSync(file, { force: true });
+      attempt.file = undefined;
+      // What was written of the object is not left: its temporary file. (Written in place, only a file that it
+      // created, unless a retry is writing it by now: a file that was there, a pipe or a device are left. The
+      // error of the download is the one of the process, not one of removing it.)
+      discardFile(output, this.attempt === attempt);
+      body.destroy?.();
       throw err;
     }
   }
