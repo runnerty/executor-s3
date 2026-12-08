@@ -16,7 +16,7 @@ import type { DeletedObject, ObjectCannedACL, S3ClientConfig, _Error as S3Delete
 import { Upload } from '@aws-sdk/lib-storage';
 import { Executor } from '@runnerty/module-core';
 import type { EndOptions } from '@runnerty/module-core';
-import { commitFile, discardFile, replacedFile, writtenFlags, writtenPath } from './replace-file';
+import { commitFile, discardFile, discardWhenCommitted, replacedFile, writtenFlags, writtenPath } from './replace-file';
 import type { ReplacedFile } from './replace-file';
 
 /** The params of a process and the config of the executor (see schema.json), interpreted. */
@@ -393,18 +393,25 @@ class s3Executor extends Executor<S3Params> {
     if (!attempt) return super.kill(params, reason, options);
     attempt.ended = true;
     attempt.abort.abort();
-    // What a download wrote of its local file is removed before the process ends. (An isolated executor ends its
-    // process as soon as it ends: what is left to do after that is not done.)
-    const discard = (): void => {
-      if (attempt.file) discardFile(attempt.file);
+    // What a download wrote of its local file is removed before the process ends. A copy over the file that has
+    // started is not stopped: the kill waits for it, and one that fails says in the error where the complete file
+    // is (see discardWhenCommitted). (An isolated executor ends its process as soon as it ends: what is left to do
+    // after that is not done.)
+    const discard = async (): Promise<EndOptions | undefined> => {
+      const file = attempt.file;
       attempt.file = undefined;
+      if (!file) return options;
+      const warn = (message: string): void => {
+        this.logger.log('warn', `${this.processId} killed: ${message}`);
+      };
+      await discardWhenCommitted(file, warn);
+      if (!file.cut) return options;
+      warn(file.cut.message);
+      return { ...options, err_output: `${this.processId} - killed: ${reason}. ${file.cut.message}` };
     };
     // (its file is being made: once it is)
-    if (attempt.opening) {
-      return attempt.opening.then(discard, discard).then(() => super.kill(params, reason, options));
-    }
-    discard();
-    return super.kill(params, reason, options);
+    const discarded = attempt.opening ? attempt.opening.then(discard, discard) : discard();
+    return discarded.then(ending => super.kill(params, reason, ending));
   }
 
   async upload(client: S3Client, params: S3Params, attempt: Attempt): Promise<Record<string, unknown>> {
