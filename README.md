@@ -46,7 +46,7 @@ Add in [config.json]:
   "accessKeyId": "ABC123",
   "secretAccessKey": "ABC123",
   "region": "eu-west-1",
-  "bucket": "my.s3bucket.com"
+  "bucket": "my-bucket"
 }
 ```
 
@@ -173,6 +173,8 @@ The object is written to a temporary file next to `local_file` (`<local_file>.<r
 ```
 
 The pattern deletes the files of its folder whose name matches it (not the ones of its subfolders). `*` is any text in a name; the other characters are themselves.
+
+The example plan that `runnerty add` creates (`plan_executor-s3_sample.json`) only deletes what it uploads: its chain uploads `./s3_sample.txt` to `runnerty_s3_sample/s3_sample.txt`, downloads it and deletes that key, in the bucket of the `s3_default` of your [config.json].
 
 [runnerty]: http://www.runnerty.io
 [downloads-image]: https://img.shields.io/npm/dm/@runnerty/executor-s3.svg

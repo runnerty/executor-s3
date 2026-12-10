@@ -7,7 +7,7 @@
       "accessKeyId": "ABC123",
       "secretAccessKey": "ABC123",
       "region": "eu-west-1",
-      "bucket": "my.s3bucket.com"
+      "bucket": "my-bucket"
     }
   ]
 }

@@ -1,0 +1,1 @@
+A file of the sample of @runnerty/executor-s3: its chain uploads it to the bucket, downloads it and deletes it.

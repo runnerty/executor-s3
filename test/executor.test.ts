@@ -975,3 +975,60 @@ describe('schema', () => {
     assert.deepEqual(schema.definitions.config.required, ['id', 'type']);
   });
 });
+
+describe('the sample of runnerty add', () => {
+  // Its plan deleted folder_test/foo.txt, folder_test/sample.txt, folder_test/sample.zip and folder_test/*.txt in
+  // the bucket of s3_default, which is the one of the project when it has that id already: running the sample
+  // deleted objects that were not its own.
+  test('its plan deletes only the key that it uploaded, after it has uploaded it', () => {
+    const scaffold = path.join(__dirname, '..', '..', 'scaffold');
+    const plan = JSON.parse(fs.readFileSync(path.join(scaffold, 'plan.json'), 'utf8'));
+    type Sample = { id: string; depends_process?: string[]; exec: Record<string, unknown> };
+    const processes: Sample[] = plan.chains.flatMap((chain: { processes: Sample[] }) => chain.processes);
+    const byId = new Map(processes.map(one => [one.id, one]));
+    // (the processes that have ended when one starts)
+    const before = (one: Sample): Sample[] =>
+      (one.depends_process ?? []).flatMap(id => {
+        const dependency = byId.get(id) as Sample;
+        return [dependency, ...before(dependency)];
+      });
+    const deletions = processes.filter(one => one.exec.method === 'delete');
+    assert.equal(deletions.length, 1);
+    for (const deletion of deletions) {
+      const key = deletion.exec.remote_path;
+      assert.equal(typeof key, 'string');
+      assert.doesNotMatch(key as string, /[*?[\]{}]/);
+      const uploads = before(deletion).filter(one => one.exec.method === 'upload' && one.exec.remote_file === key);
+      assert.equal(uploads.length, 1, `${deletion.id} deletes ${key}, which no process before it uploaded`);
+      // (a file of the sample, which `add` copies to the project)
+      const uploaded = path.join(scaffold, 'assets', uploads[0].exec.local_file as string);
+      assert.ok(fs.existsSync(uploaded), uploaded);
+    }
+  });
+
+  test('its chain runs against a bucket with other objects, and leaves them', async () => {
+    const scaffold = path.join(__dirname, '..', '..', 'scaffold');
+    const plan = JSON.parse(fs.readFileSync(path.join(scaffold, 'plan.json'), 'utf8'));
+    // (what the project had, with the keys that the sample of before deleted)
+    const theirs = ['folder_test/foo.txt', 'folder_test/sample.txt', 'folder_test/sample.zip', 'test.txt'];
+    put(...theirs);
+    // (in the folder of the project, where `add` copies the files of the sample)
+    const cwd = process.cwd();
+    fs.cpSync(path.join(scaffold, 'assets'), tmpDir, { recursive: true });
+    process.chdir(tmpDir);
+    try {
+      for (const one of plan.chains[0].processes) {
+        const { settled, process: proc } = run(one.exec);
+        assert.equal(await settled, 'resolved', `${one.id}: ${proc.err_output}`);
+        if (one.exec.method === 'upload') assert.deepEqual(remaining(), [...theirs, one.exec.remote_file].sort());
+      }
+      assert.deepEqual(remaining(), [...theirs].sort());
+      assert.equal(
+        fs.readFileSync(path.join(tmpDir, 's3_sample_downloaded.txt'), 'utf8'),
+        fs.readFileSync(path.join(scaffold, 'assets', 's3_sample.txt'), 'utf8')
+      );
+    } finally {
+      process.chdir(cwd);
+    }
+  });
+});
