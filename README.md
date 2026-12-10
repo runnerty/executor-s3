@@ -180,7 +180,5 @@ The example plan that `runnerty add` creates (`plan_executor-s3_sample.json`) on
 [downloads-image]: https://img.shields.io/npm/dm/@runnerty/executor-s3.svg
 [npm-url]: https://www.npmjs.com/package/@runnerty/executor-s3
 [npm-image]: https://img.shields.io/npm/v/@runnerty/executor-s3.svg
-[david-badge]: https://david-dm.org/runnerty/executor-s3.svg
-[david-badge-url]: https://david-dm.org/runnerty/executor-s3
 [config.json]: http://docs.runnerty.io/config/
 [plan.json]: http://docs.runnerty.io/plan/
